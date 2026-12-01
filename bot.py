@@ -11,13 +11,16 @@ from discord.ext import commands
 import google.generativeai as genai  # noqa: W0611
 import warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
+import io
 import json
 import os
 import re
 import random
 import asyncio
+import urllib.parse
+import requests
 from datetime import datetime, timedelta
-from collections import defaultdict
+from collections import defaultdict, deque
 from config import (
     DISCORD_TOKEN,
     GEMINI_API_KEY,
@@ -35,10 +38,10 @@ from config import (
 current_key_index = 0
 
 generation_config = genai.GenerationConfig(
-    temperature=0.85,
-    top_p=0.95,
+    temperature=0.6,
+    top_p=0.9,
     top_k=40,
-    max_output_tokens=1500,
+    max_output_tokens=600,
 )
 
 safety_settings = [
@@ -77,6 +80,7 @@ ai_model = create_model(GEMINI_API_KEYS[0])
 # ─────────────────────────────────────────────────────────
 user_chats = {}
 user_cooldowns = {}           # منع السبام لكل مستخدم
+processed_message_ids = deque(maxlen=500)  # منع الرد مرتين على نفس الرسالة
 USER_COOLDOWN_SECONDS = 3     # ثواني بين كل طلب للعضو
 channel_message_buffer = defaultdict(list)  # آخر رسائل كل شانل
 AUTO_CHAT_MSG_COUNT = 6       # بعد كم رسالة يدخل المحادثة
@@ -136,18 +140,28 @@ def get_channel_chat(channel_id: int):
 
 
 # ─────────────────────────────────────────────────────────
-# فلترة الكلمات السيئة (بحدود الكلمة باش ما يغلطش في كلمات عادية)
+# فلترة الكلمات السيئة (تطبيع الحروف + حدود الكلمة)
 # ─────────────────────────────────────────────────────────
+def normalize_text(text: str) -> str:
+    """تطبيع النص العربي لإزالة التشكيل وتوحيد الحروف"""
+    text = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", text)  # التشكيل والتطويل
+    text = text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    text = text.replace("ة", "ه").replace("ى", "ي")
+    text = re.sub(r"(.)\1{2,}", r"\1", text)  # تقليص الحروف المكررة 3+ مرات
+    return text
+
+
 BAD_WORD_PATTERNS = [
-    (word, re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", re.IGNORECASE))
+    (word, re.compile(rf"(?<!\w){re.escape(normalize_text(word))}(?!\w)", re.IGNORECASE))
     for word in BAD_WORDS
 ]
 
 
 def find_bad_word(text: str) -> str | None:
     """البحث عن كلمة سيئة وإرجاعها أو None"""
+    norm = normalize_text(text)
     for word, pattern in BAD_WORD_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(norm):
             return word
     return None
 
@@ -232,7 +246,17 @@ async def handle_server_bad_word(message: discord.Message, matched_word: str):
     else:
         actions_taken.append("⏸️ التايم أوت معطّل")
 
-    # 3. إرسال التقرير في الروم المخصصة
+    # 3. تنبيه مختصر في الشانل (ينحذف تلقائياً بعد 7 ثواني)
+    try:
+        timeout_note = f" (تايم أوت {timeout_minutes} د)" if any("تايم أوت:" in a for a in actions_taken) else ""
+        await message.channel.send(
+            f"⛔ {message.author.mention} احترم روحك يا خويا! ممنوع السب هنا{timeout_note}.",
+            delete_after=7,
+        )
+    except Exception:
+        pass
+
+    # 4. إرسال التقرير في الروم المخصصة
     if log_channel_id:
         log_channel = message.guild.get_channel(log_channel_id)
         if log_channel is None:
@@ -301,11 +325,104 @@ async def maybe_add_reaction(message: discord.Message):
             pass
 
 
+IMAGE_TRIGGERS = (
+    "ارسملي", "ارسم", "ولدلي صورة", "ديرلي صورة", "صنعلي صورة",
+    "اعطيني صورة", "ابعتلي صورة", "ابعثلي صورة", "توليد صورة",
+    "generate image", "draw ", "imagine ",
+)
+
+
+def extract_image_prompt(text: str) -> str | None:
+    """استخراج وصف الصورة إذا طلب المستخدم توليد صورة"""
+    lower = text.lower().strip()
+    for trigger in IMAGE_TRIGGERS:
+        if lower.startswith(trigger):
+            prompt = text[len(trigger):].strip(" :،,-")
+            return prompt if prompt else text
+        if trigger in lower and ("صورة" in lower or "ارسم" in lower or "image" in lower or "draw" in lower):
+            return text
+    return None
+
+
+async def translate_to_image_prompt(user_prompt: str) -> str:
+    """ترجمة وصف الصورة للإنجليزية عبر Gemini باش تطلع الصورة احترافية"""
+    global ai_model
+    try:
+        translate_prompt = (
+            f"Translate and expand this image request into a concise, vivid English image generation prompt "
+            f"(max 30 words, no explanations, output ONLY the English prompt):\n{user_prompt}"
+        )
+        for _ in range(min(3, len(GEMINI_API_KEYS))):
+            try:
+                res = await asyncio.to_thread(
+                    ai_model.generate_content,
+                    translate_prompt,
+                    request_options={"retry": None, "timeout": 10},
+                )
+                if res and res.text:
+                    return res.text.strip().splitlines()[0]
+            except Exception as err:
+                if any(k in str(err).lower() for k in ("quota", "rate", "429", "resource", "503", "timeout")):
+                    ai_model = rotate_key()
+                else:
+                    break
+    except Exception:
+        pass
+    return user_prompt
+
+
+async def generate_and_send_image(channel_or_message, prompt_text: str, reply_to: discord.Message | None = None):
+    """توليد صورة وإرسالها في الديسكورد"""
+    if contains_bad_words(prompt_text) or is_exploit_request(prompt_text):
+        msg = "⛔ ما نقدرش نولد هاد النوع من الصور يا صاحبي."
+        if reply_to:
+            await reply_to.reply(msg)
+        else:
+            await channel_or_message.send(msg)
+        return
+
+    target_ch = reply_to.channel if reply_to else channel_or_message
+    async with target_ch.typing():
+        try:
+            en_prompt = await translate_to_image_prompt(prompt_text)
+            encoded = urllib.parse.quote(en_prompt)
+            seed = random.randint(1, 999999)
+            url = f"https://image.pollinations.ai/prompt/{encoded}?width=768&height=768&seed={seed}&nologo=true"
+
+            resp = await asyncio.to_thread(requests.get, url, timeout=30)
+            if resp.status_code != 200 or len(resp.content) < 1000:
+                raise Exception(f"HTTP {resp.status_code}")
+
+            img_file = discord.File(io.BytesIO(resp.content), filename="dex_ai_image.jpg")
+            embed = discord.Embed(
+                title="🎨 هاهي الصورة لي طلبتها!",
+                description=f"**الوصف:** {prompt_text[:200]}",
+                color=0x9B59B6,
+            )
+            embed.set_image(url="attachment://dex_ai_image.jpg")
+            embed.set_footer(text="توليد Dex AI 🇩🇿")
+
+            if reply_to:
+                await reply_to.reply(embed=embed, file=img_file)
+            else:
+                await target_ch.send(embed=embed, file=img_file)
+        except Exception as e:
+            print(f"[IMG ERROR] {e}", flush=True)
+            err_txt = "😅 ما قدرتش نولد الصورة دروك يا خويا، عاود جرّب من بعد شوية."
+            if reply_to:
+                await reply_to.reply(err_txt)
+            else:
+                await target_ch.send(err_txt)
+
+
 @bot.event
 async def on_message(message: discord.Message):
-    # تجاهل رسائل البوت نفسه
+    # تجاهل رسائل البوت نفسه ومنع المعالجة المكررة لنفس الرسالة
     if message.author.bot:
         return
+    if message.id in processed_message_ids:
+        return
+    processed_message_ids.append(message.id)
 
     # ═══════════════════════════════════════════
     # 🛡️ فحص السب في السيرفر كامل (قبل كل شي)
@@ -407,6 +524,14 @@ async def on_message(message: discord.Message):
     if now_ts - last_user_ts < USER_COOLDOWN_SECONDS:
         return
     user_cooldowns[message.author.id] = now_ts
+
+    # ═══════════════════════════════════════════
+    # 🎨 طلب توليد صورة بالمنشن
+    # ═══════════════════════════════════════════
+    img_prompt = extract_image_prompt(user_text)
+    if img_prompt:
+        await generate_and_send_image(message.channel, img_prompt, reply_to=message)
+        return
 
     # ═══════════════════════════════════════════
     # 🤖 توليد الرد بالذكاء الاصطناعي
@@ -612,6 +737,7 @@ async def help_command(ctx):
         name="⚙️ الأوامر",
         value=(
             "`!help` / `!مساعدة` - هاد القائمة\n"
+            "`!صورة <الوصف>` / `!imagine` - توليد صورة بالذكاء الاصطناعي\n"
             "`!info` / `!معلومات` - معلومات على البوت\n"
             "`!reset` / `!مسح` - مسح المحادثة\n"
             "`!ping` - فحص السرعة\n"
@@ -680,6 +806,15 @@ async def topics_command(ctx):
 
     embed.set_footer(text="صنعني Dex 🇩🇿 | منشنّي وسقسيني!")
     await ctx.send(embed=embed)
+
+
+@bot.command(name="imagine", aliases=["صورة", "img", "ارسم"])
+async def imagine_command(ctx, *, prompt: str = None):
+    """توليد صورة بالذكاء الاصطناعي"""
+    if not prompt:
+        await ctx.reply("🎨 اكتب وصف الصورة لي تحبها! مثال: `!صورة قط يلبس نظارات في الجزائر`")
+        return
+    await generate_and_send_image(ctx.channel, prompt, reply_to=ctx.message)
 
 
 # ─────────────────────────────────────────────────────────
