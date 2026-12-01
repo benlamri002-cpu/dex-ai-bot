@@ -1,0 +1,812 @@
+"""
+╔══════════════════════════════════════════════════════════╗
+║           🤖 Dex AI Bot - Discord Bot                    ║
+║           صنعه: Dex                                      ║
+║           يتكلم جزائري باحترافية                         ║
+╚══════════════════════════════════════════════════════════╝
+"""
+
+import discord
+from discord.ext import commands
+import google.generativeai as genai  # noqa: W0611
+import warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+import json
+import os
+import re
+import random
+import asyncio
+from datetime import datetime, timedelta
+from collections import defaultdict
+from config import (
+    DISCORD_TOKEN,
+    GEMINI_API_KEY,
+    GEMINI_API_KEYS,
+    BAD_WORDS,
+    EXPLOIT_KEYWORDS,
+    CULTURAL_TOPICS,
+    SYSTEM_PROMPT,
+    MAX_RESPONSE_LENGTH,
+)
+
+# ─────────────────────────────────────────────────────────
+# 🔄 نظام تدوير مفاتيح API
+# ─────────────────────────────────────────────────────────
+current_key_index = 0
+
+generation_config = genai.GenerationConfig(
+    temperature=0.85,
+    top_p=0.95,
+    top_k=40,
+    max_output_tokens=1500,
+)
+
+safety_settings = [
+    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_MEDIUM_AND_ABOVE"},
+    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_MEDIUM_AND_ABOVE"},
+    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_MEDIUM_AND_ABOVE"},
+    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_MEDIUM_AND_ABOVE"},
+]
+
+
+def create_model(api_key: str, model_name: str = "gemini-3.1-flash-lite"):
+    """إنشاء موديل Gemini بمفتاح معين"""
+    genai.configure(api_key=api_key)
+    return genai.GenerativeModel(
+        model_name=model_name,
+        generation_config=generation_config,
+        safety_settings=safety_settings,
+        system_instruction=SYSTEM_PROMPT,
+    )
+
+
+def rotate_key(model_name: str = "gemini-3.1-flash-lite"):
+    """تدوير المفتاح للمفتاح التالي"""
+    global current_key_index
+    current_key_index = (current_key_index + 1) % len(GEMINI_API_KEYS)
+    new_key = GEMINI_API_KEYS[current_key_index]
+    print(f"🔄 تبديل المفتاح ← المفتاح #{current_key_index + 1}", flush=True)
+    return create_model(new_key, model_name)
+
+
+# إعداد أول موديل
+ai_model = create_model(GEMINI_API_KEYS[0])
+
+# ─────────────────────────────────────────────────────────
+# تخزين المحادثات + تتبع الشات العام + إعدادات الموديريشن
+# ─────────────────────────────────────────────────────────
+user_chats = {}
+user_cooldowns = {}           # منع السبام لكل مستخدم
+USER_COOLDOWN_SECONDS = 3     # ثواني بين كل طلب للعضو
+channel_message_buffer = defaultdict(list)  # آخر رسائل كل شانل
+AUTO_CHAT_MSG_COUNT = 6       # بعد كم رسالة يدخل المحادثة
+AUTO_CHAT_COOLDOWN = 120      # ثواني بين كل تدخل تلقائي
+last_auto_chat = {}           # آخر مرة تدخل في كل شانل
+
+MOD_CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "moderation_config.json")
+
+
+def load_mod_config() -> dict:
+    """تحميل إعدادات الحماية لكل سيرفر"""
+    if os.path.exists(MOD_CONFIG_FILE):
+        try:
+            with open(MOD_CONFIG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_mod_config(data: dict):
+    """حفظ إعدادات الحماية"""
+    with open(MOD_CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+mod_configs = load_mod_config()
+
+
+def get_guild_mod(guild_id: int) -> dict:
+    """إعدادات السيرفر الافتراضية أو المحفوظة"""
+    key = str(guild_id)
+    if key not in mod_configs:
+        mod_configs[key] = {
+            "log_channel_id": None,
+            "timeout_minutes": 10,
+            "delete_message": True,
+        }
+        save_mod_config(mod_configs)
+    return mod_configs[key]
+
+
+def get_chat(user_id: int):
+    """الحصول على محادثة المستخدم أو إنشاء واحدة جديدة"""
+    global ai_model
+    if user_id not in user_chats:
+        user_chats[user_id] = ai_model.start_chat(history=[])
+    return user_chats[user_id]
+
+def get_channel_chat(channel_id: int):
+    """محادثة خاصة بالشانل للتدخل التلقائي"""
+    global ai_model
+    key = f"channel_{channel_id}"
+    if key not in user_chats:
+        user_chats[key] = ai_model.start_chat(history=[])
+    return user_chats[key]
+
+
+# ─────────────────────────────────────────────────────────
+# فلترة الكلمات السيئة (بحدود الكلمة باش ما يغلطش في كلمات عادية)
+# ─────────────────────────────────────────────────────────
+BAD_WORD_PATTERNS = [
+    (word, re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", re.IGNORECASE))
+    for word in BAD_WORDS
+]
+
+
+def find_bad_word(text: str) -> str | None:
+    """البحث عن كلمة سيئة وإرجاعها أو None"""
+    for word, pattern in BAD_WORD_PATTERNS:
+        if pattern.search(text):
+            return word
+    return None
+
+
+def contains_bad_words(text: str) -> bool:
+    """فحص إذا كان النص يحتوي على كلمات سيئة"""
+    return find_bad_word(text) is not None
+
+
+def is_exploit_request(text: str) -> bool:
+    """فحص إذا كان الطلب يتعلق بثغرات أو سكريبتات"""
+    text_lower = text.lower()
+    for keyword in EXPLOIT_KEYWORDS:
+        if keyword.lower() in text_lower:
+            return True
+    return False
+
+
+# ─────────────────────────────────────────────────────────
+# إعداد البوت
+# ─────────────────────────────────────────────────────────
+intents = discord.Intents.default()
+intents.message_content = True
+
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+
+
+# ─────────────────────────────────────────────────────────
+# الأحداث
+# ─────────────────────────────────────────────────────────
+@bot.event
+async def on_ready():
+    print(f"╔══════════════════════════════════════════╗")
+    print(f"║  ✅ البوت شغال!                          ║")
+    print(f"║  📛 الاسم: {bot.user.name:<28} ║")
+    print(f"║  🆔 ID: {bot.user.id:<30} ║")
+    print(f"║  🌐 السيرفرات: {len(bot.guilds):<24} ║")
+    print(f"╚══════════════════════════════════════════╝")
+
+    # حالة البوت
+    activity = discord.Activity(
+        type=discord.ActivityType.listening,
+        name="منشنّي باش نهدر معاك 🇩🇿"
+    )
+    await bot.change_presence(status=discord.Status.online, activity=activity)
+
+
+async def handle_server_bad_word(message: discord.Message, matched_word: str):
+    """معالجة السب في السيرفر: حذف اختياري + تايم أوت + إرسال اللوغ لروم مخصصة"""
+    mod_cfg = get_guild_mod(message.guild.id)
+    timeout_minutes = mod_cfg.get("timeout_minutes", 10)
+    delete_msg = mod_cfg.get("delete_message", True)
+    log_channel_id = mod_cfg.get("log_channel_id")
+
+    original_content = message.content
+    actions_taken = []
+
+    # 1. حذف الرسالة إذا مفعل
+    if delete_msg:
+        try:
+            await message.delete()
+            actions_taken.append("🗑️ تم حذف الرسالة")
+        except discord.Forbidden:
+            actions_taken.append("⚠️ ما قدرتش نحذف الرسالة (نقص صلاحيات)")
+        except discord.NotFound:
+            pass
+    else:
+        actions_taken.append("📝 الرسالة بقات (الحذف معطّل)")
+
+    # 2. إعطاء تايم أوت
+    if timeout_minutes > 0 and isinstance(message.author, discord.Member):
+        try:
+            await message.author.timeout(
+                timedelta(minutes=timeout_minutes),
+                reason=f"كلام غير لائق ({matched_word})",
+            )
+            actions_taken.append(f"⏳ تايم أوت: {timeout_minutes} دقيقة")
+        except discord.Forbidden:
+            actions_taken.append("⚠️ ما قدرتش نعطيه تايم أوت (رتبتو عالية أو نقص صلاحيات)")
+        except Exception as e:
+            actions_taken.append(f"⚠️ خطأ في التايم أوت: {e}")
+    else:
+        actions_taken.append("⏸️ التايم أوت معطّل")
+
+    # 3. إرسال التقرير في الروم المخصصة
+    if log_channel_id:
+        log_channel = message.guild.get_channel(log_channel_id)
+        if log_channel is None:
+            try:
+                log_channel = await message.guild.fetch_channel(log_channel_id)
+            except Exception:
+                log_channel = None
+
+        if log_channel:
+            embed = discord.Embed(
+                title="🚨 رصد كلام غير لائق (سب/شتم)",
+                color=0xE74C3C,
+                timestamp=datetime.now(),
+            )
+            embed.add_field(
+                name="👤 العضو",
+                value=f"{message.author.mention}\n`{message.author.name}` (`{message.author.id}`)",
+                inline=True,
+            )
+            embed.add_field(
+                name="📍 الروم",
+                value=f"{message.channel.mention}",
+                inline=True,
+            )
+            embed.add_field(
+                name="🔍 الكلمة المرصودة",
+                value=f"||{matched_word}||",
+                inline=True,
+            )
+            content_preview = original_content[:1000] if original_content else "—"
+            embed.add_field(
+                name="💬 الكلام لي قالو",
+                value=f"```{content_preview}```",
+                inline=False,
+            )
+            embed.add_field(
+                name="⚡ الإجراءات",
+                value="\n".join(actions_taken),
+                inline=False,
+            )
+            embed.set_footer(text="نظام الحماية | Dex AI")
+            try:
+                await log_channel.send(embed=embed)
+            except Exception as e:
+                print(f"[MOD-LOG ERROR] {e}", flush=True)
+
+
+async def maybe_add_reaction(message: discord.Message):
+    """إضافة رياكشن طبيعي أحياناً في الشات العام"""
+    text = message.content.lower()
+    if len(text) < 3 or random.random() > 0.14:
+        return
+
+    emoji = None
+    if any(w in text for w in ("هههه", "hhh", "mdr", "lol", "😂", "🤣")):
+        emoji = "😂"
+    elif any(w in text for w in ("واعر", "مليح", "صح", "برافو", "bravo", "top", "🔥")):
+        emoji = "🔥"
+    elif any(w in text for w in ("والله", "يعطيك الصحة", "شكرا", "merci", "❤️")):
+        emoji = "👍"
+
+    if emoji:
+        try:
+            await message.add_reaction(emoji)
+        except Exception:
+            pass
+
+
+@bot.event
+async def on_message(message: discord.Message):
+    # تجاهل رسائل البوت نفسه
+    if message.author.bot:
+        return
+
+    # ═══════════════════════════════════════════
+    # 🛡️ فحص السب في السيرفر كامل (قبل كل شي)
+    # ═══════════════════════════════════════════
+    if message.guild and message.content:
+        matched_word = find_bad_word(message.content)
+        if matched_word:
+            await handle_server_bad_word(message, matched_word)
+            return
+
+    # ═══════════════════════════════════════════
+    # 🔍 تحديد نوع التفاعل (جلب الرسالة المردود عليها مرة واحدة فقط)
+    # ═══════════════════════════════════════════
+    is_mentioned = bot.user in message.mentions
+    is_reply_to_bot = False
+    ref_msg = None
+    if message.reference and message.reference.message_id:
+        try:
+            ref_msg = await message.channel.fetch_message(message.reference.message_id)
+            if ref_msg.author == bot.user:
+                is_reply_to_bot = True
+        except Exception:
+            pass
+
+    should_respond = is_mentioned or is_reply_to_bot
+
+    # ═══════════════════════════════════════════
+    # 💬 نظام التدخل التلقائي + رياكشنات في الشات العام
+    # ═══════════════════════════════════════════
+    if not should_respond and message.guild:
+        clean_msg = message.content.strip()
+        # تجاهل الرسائل القصيرة جداً أو الأوامر
+        if len(clean_msg) >= 3 and not clean_msg.startswith("!"):
+            channel_id = message.channel.id
+            channel_message_buffer[channel_id].append({
+                "author": message.author.display_name,
+                "content": clean_msg,
+                "time": datetime.now().strftime('%H:%M'),
+            })
+            if len(channel_message_buffer[channel_id]) > 15:
+                channel_message_buffer[channel_id] = channel_message_buffer[channel_id][-15:]
+
+            # رياكشن طبيعي أحياناً
+            await maybe_add_reaction(message)
+
+            now = datetime.now().timestamp()
+            last_time = last_auto_chat.get(channel_id, 0)
+            msg_count = len(channel_message_buffer[channel_id])
+
+            if msg_count >= AUTO_CHAT_MSG_COUNT and (now - last_time) > AUTO_CHAT_COOLDOWN:
+                if random.random() < 0.40:
+                    last_auto_chat[channel_id] = now
+                    await auto_chat_respond(message.channel, channel_id)
+
+    # ═══════════════════════════════════════════
+    # إذا ما كانش منشن ولا ريبلاي، خلّي الأوامر فقط
+    # ═══════════════════════════════════════════
+    if not should_respond:
+        await bot.process_commands(message)
+        return
+
+    # إزالة المنشن من النص
+    user_text = re.sub(r'<@!?\d+>', '', message.content).strip()
+
+    if not user_text:
+        await message.reply(
+            "وش راك خويا؟ 👋 منشنّي وقولي واش تحب!"
+        )
+        return
+
+    # ═══════════════════════════════════════════
+    # 🛡️ فلترة السب في الخاص (DM)
+    # ═══════════════════════════════════════════
+    if not message.guild and contains_bad_words(user_text):
+        responses = [
+            "⛔ يا صاحبي، الكلام الزين هو لي يبقى. ما نقبلش الشتيمة، هدر معايا بالاحترام وأنا نجاوبك 🙏",
+            "🚫 واش هاد الكلام يا خويا؟ أنا نحترمك، احترمني. بدّل كلامك وأنا هنا نعاونك 💪",
+            "❌ ما نقدرش نقبل هاد الهدرة. الاحترام أساس كل حوار، عاود كلامك بطريقة محترمة 🤝",
+        ]
+        await message.reply(random.choice(responses))
+        return
+
+    # ═══════════════════════════════════════════
+    # 🔒 حماية من طلبات الثغرات
+    # ═══════════════════════════════════════════
+    if is_exploit_request(user_text):
+        await message.reply(
+            "🔒 ما نقدرش نعطيك سكريبتات ولا ثغرات يا صاحبي.\n"
+            "أنا هنا باش نعاونك في حوايج مفيدة ومحترمة.\n"
+            "لوكان عندك سؤال آخر، أنا حاضر! 💡"
+        )
+        return
+
+    # ═══════════════════════════════════════════
+    # ⏱️ حماية من السبام (Cooldown للعضو)
+    # ═══════════════════════════════════════════
+    now_ts = datetime.now().timestamp()
+    last_user_ts = user_cooldowns.get(message.author.id, 0)
+    if now_ts - last_user_ts < USER_COOLDOWN_SECONDS:
+        return
+    user_cooldowns[message.author.id] = now_ts
+
+    # ═══════════════════════════════════════════
+    # 🤖 توليد الرد بالذكاء الاصطناعي
+    # ═══════════════════════════════════════════
+    await generate_ai_reply(message, user_text, ref_msg)
+    await bot.process_commands(message)
+
+
+async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: discord.Message | None = None):
+    """توليد رد AI وإرساله"""
+    print(f"[MSG] {message.author.display_name} ({message.author.id}): {user_text[:60]}", flush=True)
+    async with message.channel.typing():
+        try:
+            is_new_chat = message.author.id not in user_chats
+            chat = get_chat(message.author.id)
+
+            # لو أول رسالة للعضو وجاية كرد على تدخل البوت، نمرر آخر سياق الشات العام
+            channel_ctx = ""
+            if is_new_chat and message.guild:
+                recent = channel_message_buffer.get(message.channel.id, [])[-4:]
+                if recent:
+                    lines = "\n".join(f"- {m['author']}: {m['content']}" for m in recent)
+                    channel_ctx = f"[سياق الشات العام قبلها:\n{lines}]\n"
+
+            reply_context = ""
+            if ref_msg and ref_msg.content:
+                reply_context = f" [رداً على: \"{ref_msg.content[:120]}\"]"
+
+            context_text = f"{channel_ctx}[المتحدث: {message.author.display_name}]{reply_context}: {user_text}"
+
+            # محاولة الإرسال مع تدوير المفاتيح عند الخطأ (بدون حظر event loop)
+            reply_text = None
+            attempts = 0
+            last_error = None
+            while attempts < len(GEMINI_API_KEYS):
+                try:
+                    response = await asyncio.to_thread(
+                        chat.send_message,
+                        context_text,
+                        request_options={"retry": None, "timeout": 15},
+                    )
+                    reply_text = response.text
+                    break
+                except Exception as api_err:
+                    err_str = str(api_err).lower()
+                    if any(k in err_str for k in ("quota", "rate", "429", "resource", "timeout", "deadline", "503")):
+                        global ai_model
+                        old_history = list(chat.history) if chat else []
+                        ai_model = rotate_key()
+                        user_chats[message.author.id] = ai_model.start_chat(history=old_history)
+                        chat = user_chats[message.author.id]
+                        attempts += 1
+                        last_error = api_err
+                    else:
+                        raise api_err
+
+            if reply_text is None:
+                raise last_error or Exception("All API keys exhausted")
+
+            # تقسيم الرد إذا كان طويلاً
+            if len(reply_text) > MAX_RESPONSE_LENGTH:
+                chunks = split_message(reply_text, MAX_RESPONSE_LENGTH)
+                for i, chunk in enumerate(chunks):
+                    if i == 0:
+                        await message.reply(chunk)
+                    else:
+                        await message.channel.send(chunk)
+            else:
+                await message.reply(reply_text)
+
+        except Exception as e:
+            error_msg = str(e)
+            print(f"[ERROR] {error_msg}", flush=True)
+
+            if "quota" in error_msg.lower() or "rate" in error_msg.lower() or "429" in error_msg.lower():
+                await message.reply(
+                    "⏳ يا خويا، عندي بزاف الطلبات دروك. عاود حاول من بعد شوية! 🔄"
+                )
+            elif "safety" in error_msg.lower() or "blocked" in error_msg.lower():
+                await message.reply(
+                    "⚠️ ما نقدرش نجاوب على هاد السؤال يا صاحبي. جرّب سؤال آخر! 🤔"
+                )
+            else:
+                await message.reply(
+                    "😅 صرا مشكل تقني يا خويا. عاود حاول من بعد! 🔧"
+                )
+
+
+async def auto_chat_respond(channel, channel_id: int):
+    """البوت يتدخل تلقائياً في محادثة الشات العام"""
+    try:
+        messages_data = channel_message_buffer.get(channel_id, [])
+        if not messages_data:
+            return
+
+        # تجميع آخر الرسائل كسياق
+        conversation = "\n".join(
+            f"- {m['author']} ({m['time']}): {m['content']}"
+            for m in messages_data[-10:]
+        )
+
+        prompt = (
+            f"[أنت تتابع محادثة في شات عام بين أشخاص. شارك معاهم بشكل طبيعي]\n"
+            f"[لا تكون رسمي بزاف، كون عادي كأنك واحد من الجماعة، امزح، علّق، شارك رأيك]\n"
+            f"[خليك قصير ومختصر - جملة أو جملتين كيما أي شخص عادي في الشات]\n"
+            f"[ما تقولش 'أنا بوت' ولا 'أنا ذكاء اصطناعي' خلّي الحوار طبيعي]\n\n"
+            f"المحادثة الحالية:\n{conversation}\n\n"
+            f"شارك في المحادثة بتعليق قصير وطبيعي بالجزائرية:"
+        )
+
+        chat = get_channel_chat(channel_id)
+
+        reply_text = None
+        attempts = 0
+        while attempts < len(GEMINI_API_KEYS):
+            try:
+                response = await asyncio.to_thread(
+                    chat.send_message,
+                    prompt,
+                    request_options={"retry": None, "timeout": 12},
+                )
+                reply_text = response.text
+                break
+            except Exception as api_err:
+                err_str = str(api_err).lower()
+                if any(k in err_str for k in ("quota", "rate", "429", "resource", "timeout", "deadline", "503")):
+                    global ai_model
+                    ai_model = rotate_key()
+                    key = f"channel_{channel_id}"
+                    if key in user_chats:
+                        del user_chats[key]
+                    chat = get_channel_chat(channel_id)
+                    attempts += 1
+                else:
+                    return  # إذا خطأ آخر ما يتدخلش
+
+        if reply_text:
+            # خلي الرد قصير للتدخل التلقائي
+            if len(reply_text) > 500:
+                reply_text = reply_text[:497] + "..."
+            async with channel.typing():
+                # تأخير طبيعي باش ما يبانش بوت
+                await asyncio.sleep(random.uniform(1.5, 3.5))
+            await channel.send(reply_text)
+            # حفظ رد البوت في السياق ومسح القديم فقط
+            channel_message_buffer[channel_id] = channel_message_buffer[channel_id][-4:] + [{
+                "author": bot.user.display_name,
+                "content": reply_text,
+                "time": datetime.now().strftime('%H:%M'),
+            }]
+
+    except Exception as e:
+        print(f"[AUTO-CHAT ERROR] {e}")
+
+
+def split_message(text: str, max_length: int) -> list:
+    """تقسيم الرسالة الطويلة"""
+    chunks = []
+    while len(text) > max_length:
+        split_at = text.rfind("\n", 0, max_length)
+        if split_at == -1:
+            split_at = text.rfind(" ", 0, max_length)
+        if split_at == -1:
+            split_at = max_length
+        chunks.append(text[:split_at])
+        text = text[split_at:].lstrip()
+    if text:
+        chunks.append(text)
+    return chunks
+
+
+# ─────────────────────────────────────────────────────────
+# الأوامر
+# ─────────────────────────────────────────────────────────
+@bot.command(name="help", aliases=["مساعدة"])
+async def help_command(ctx):
+    """عرض قائمة الأوامر"""
+    embed = discord.Embed(
+        title="🤖 Dex AI Bot - المساعدة",
+        description="مرحبا بيك! أنا بوت ذكي نهدر بالجزائرية 🇩🇿",
+        color=0x2ECC71,
+    )
+    embed.add_field(
+        name="💬 كيفاش تهدر معايا؟",
+        value="منشنّي (`@BotName`) وقولي واش تحب!",
+        inline=False,
+    )
+    embed.add_field(
+        name="📚 المواضيع لي نعرفهم",
+        value=(
+            "• 🏛️ التاريخ والحضارة\n"
+            "• 🌍 الثقافة والتقاليد\n"
+            "• 🔬 العلوم والتكنولوجيا\n"
+            "• 📖 الأدب والشعر\n"
+            "• ⚽ الرياضة\n"
+            "• 🎵 الفن والموسيقى\n"
+            "• 💡 نصائح ومعلومات عامة\n"
+            "• 🇩🇿 كل ما يخص الجزائر"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="⚙️ الأوامر",
+        value=(
+            "`!help` / `!مساعدة` - هاد القائمة\n"
+            "`!info` / `!معلومات` - معلومات على البوت\n"
+            "`!reset` / `!مسح` - مسح المحادثة\n"
+            "`!ping` - فحص السرعة\n"
+            "`!topics` / `!مواضيع` - المواضيع المتاحة\n"
+            "`!اعدادات` / `!mod` - إعدادات الحماية (للأدمن)"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="صنعني Dex بكل ❤️ | 🇩🇿")
+    embed.set_thumbnail(url=bot.user.avatar.url if bot.user.avatar else "")
+
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="info", aliases=["معلومات"])
+async def info_command(ctx):
+    """معلومات عن البوت"""
+    embed = discord.Embed(
+        title="ℹ️ معلومات Dex AI Bot",
+        color=0x3498DB,
+    )
+    embed.add_field(name="👨‍💻 صانع البوت", value="**Dex**", inline=True)
+    embed.add_field(name="🤖 نوع الذكاء", value="Gemini AI", inline=True)
+    embed.add_field(name="🌐 السيرفرات", value=str(len(bot.guilds)), inline=True)
+    embed.add_field(name="👥 المستخدمين", value=str(len(set(bot.get_all_members()))), inline=True)
+    embed.add_field(name="🏓 البينغ", value=f"{round(bot.latency * 1000)}ms", inline=True)
+    embed.add_field(name="🇩🇿 اللغة", value="جزائرية / عربية", inline=True)
+    embed.set_footer(text="ابتكرني Dex 💜")
+
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="reset", aliases=["مسح"])
+async def reset_command(ctx):
+    """مسح تاريخ المحادثة"""
+    user_id = ctx.author.id
+    if user_id in user_chats:
+        del user_chats[user_id]
+    await ctx.send("🗑️ تمسحت المحادثة تاعك يا خويا! نقدرو نبداو من جديد 🔄")
+
+
+@bot.command(name="ping")
+async def ping_command(ctx):
+    """فحص سرعة البوت"""
+    latency = round(bot.latency * 1000)
+    if latency < 100:
+        status = "🟢 ممتاز"
+    elif latency < 200:
+        status = "🟡 مقبول"
+    else:
+        status = "🔴 بطيء"
+
+    await ctx.send(f"🏓 البينغ: **{latency}ms** | الحالة: {status}")
+
+
+@bot.command(name="topics", aliases=["مواضيع"])
+async def topics_command(ctx):
+    """عرض المواضيع المتاحة"""
+    embed = discord.Embed(
+        title="📚 المواضيع لي نقدر نهدر فيهم",
+        description="منشنّي واسألني على أي موضوع من هادو! 👇",
+        color=0xE74C3C,
+    )
+    for emoji, topic, desc in CULTURAL_TOPICS:
+        embed.add_field(name=f"{emoji} {topic}", value=desc, inline=True)
+
+    embed.set_footer(text="صنعني Dex 🇩🇿 | منشنّي وسقسيني!")
+    await ctx.send(embed=embed)
+
+
+# ─────────────────────────────────────────────────────────
+# 🛡️ أوامر إعدادات الحماية من السب (للأدمن فقط)
+# ─────────────────────────────────────────────────────────
+def is_admin():
+    """التحقق من صلاحية الأدمن أو إدارة السيرفر"""
+    async def predicate(ctx):
+        if ctx.guild and (ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_guild):
+            return True
+        await ctx.send("⛔ هاد الأمر للأدمن فقط يا خويا!")
+        return False
+    return commands.check(predicate)
+
+
+@bot.command(name="mod", aliases=["اعدادات", "الحماية"])
+@is_admin()
+async def mod_settings_command(ctx):
+    """عرض إعدادات الحماية من السب وطريقة تعديلها"""
+    cfg = get_guild_mod(ctx.guild.id)
+    log_id = cfg.get("log_channel_id")
+    log_str = f"<#{log_id}>" if log_id else "❌ غير محددة"
+    timeout_min = cfg.get("timeout_minutes", 10)
+    timeout_str = f"⏳ {timeout_min} دقيقة" if timeout_min > 0 else "⏸️ معطّل"
+    delete_str = "✅ نعم (يحذف)" if cfg.get("delete_message", True) else "❌ لا (يخليها)"
+
+    embed = discord.Embed(
+        title="🛡️ إعدادات الحماية من السب",
+        description="البوت يفحص كلام الناس كامل في السيرفر ويطبق هاد الإعدادات:",
+        color=0xF39C12,
+    )
+    embed.add_field(name="📍 روم اللوغ (التقارير)", value=log_str, inline=True)
+    embed.add_field(name="⏳ مدة التايم أوت", value=timeout_str, inline=True)
+    embed.add_field(name="🗑️ حذف الرسالة", value=delete_str, inline=True)
+    embed.add_field(
+        name="📝 أوامر التعديل",
+        value=(
+            "`!setlog #روم` — تحديد روم إرسال السب (أو `!setlog off` للإلغاء)\n"
+            "`!settimeout 10` — مدة التايم أوت بالدقائق (`0` للإلغاء)\n"
+            "`!setdelete نعم` أو `لا` (أو `on` / `off`) — حذف الرسالة أو لا"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="نظام الحماية | Dex AI")
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="setlog", aliases=["روم_السب", "تحديد_الروم"])
+@is_admin()
+async def set_log_channel(ctx, channel: str = None):
+    """تحديد روم تقارير السب"""
+    if not channel:
+        await ctx.send("⚠️ اكتب: `!setlog #اسم_الروم` أو `!setlog off` باش تلغيها.")
+        return
+
+    cfg = get_guild_mod(ctx.guild.id)
+    if channel.lower() in ("off", "لا", "الغاء", "none", "0"):
+        cfg["log_channel_id"] = None
+        save_mod_config(mod_configs)
+        await ctx.send("✅ تم إلغاء روم تقارير السب.")
+        return
+
+    # استخراج ID الروم من المنشن <#123456> أو رقم مباشر
+    match = re.search(r"(\d+)", channel)
+    if not match:
+        await ctx.send("❌ ما لقيتش الروم يا خويا! منشنها كيما هكا: `!setlog #logs`")
+        return
+
+    ch_id = int(match.group(1))
+    target_ch = ctx.guild.get_channel(ch_id)
+    if not target_ch:
+        await ctx.send("❌ هاد الروم ما كايناش في السيرفر!")
+        return
+
+    cfg["log_channel_id"] = ch_id
+    save_mod_config(mod_configs)
+    await ctx.send(f"✅ تمام! أي واحد يسب في السيرفر راح نبعث كلامو وتقريرو في {target_ch.mention} 🚨")
+
+
+@bot.command(name="settimeout", aliases=["تايم_اوت", "مدة_التايم"])
+@is_admin()
+async def set_timeout_duration(ctx, minutes: int = None):
+    """تحديد مدة التايم أوت بالدقائق"""
+    if minutes is None or minutes < 0 or minutes > 40320:
+        await ctx.send("⚠️ اكتب عدد الدقائق (من `0` إلى `40320`). مثال: `!settimeout 10` (`0` = بدون تايم أوت)")
+        return
+
+    cfg = get_guild_mod(ctx.guild.id)
+    cfg["timeout_minutes"] = minutes
+    save_mod_config(mod_configs)
+
+    if minutes == 0:
+        await ctx.send("✅ تم تعطيل التايم أوت التلقائي.")
+    else:
+        await ctx.send(f"✅ تمام! أي واحد يسب راح ياخذ تايم أوت **{minutes} دقيقة** ⏳")
+
+
+@bot.command(name="setdelete", aliases=["حذف_السب", "حذف_الرسالة"])
+@is_admin()
+async def set_delete_message(ctx, choice: str = None):
+    """تحديد حذف رسالة السب أو إبقائها"""
+    if not choice:
+        await ctx.send("⚠️ اكتب: `!setdelete نعم` أو `!setdelete لا` (أو `on` / `off`)")
+        return
+
+    val = choice.lower().strip()
+    if val in ("نعم", "ايه", "on", "yes", "true", "1"):
+        delete_flag = True
+    elif val in ("لا", "off", "no", "false", "0"):
+        delete_flag = False
+    else:
+        await ctx.send("❌ اختار غير `نعم` ولا `لا` (أو `on` / `off`).")
+        return
+
+    cfg = get_guild_mod(ctx.guild.id)
+    cfg["delete_message"] = delete_flag
+    save_mod_config(mod_configs)
+
+    if delete_flag:
+        await ctx.send("✅ تمام! كي واحد يسب **راح تتحذف رسالتو** مباشرة 🗑️")
+    else:
+        await ctx.send("✅ تمام! كي واحد يسب **ما تتحذفش رسالتو** (تبقى في الشات) 📝")
+
+
+# ─────────────────────────────────────────────────────────
+# تشغيل البوت
+# ─────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    print("🚀 جاري تشغيل Dex AI Bot...")
+    bot.run(DISCORD_TOKEN)
