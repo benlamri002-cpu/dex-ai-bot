@@ -150,31 +150,39 @@ def get_channel_chat(channel_id: int):
 # فلترة الكلمات السيئة (تطبيع الحروف + حدود الكلمة)
 # ─────────────────────────────────────────────────────────
 def normalize_text(text: str) -> str:
-    """تطبيع النص العربي لإزالة التشكيل وتوحيد الحروف"""
-    text = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", text)  # التشكيل والتطويل
+    """تطبيع النص العربي لإزالة التشكيل وتوحيد الحروف والرموز المخفية"""
+    # إزالة الأحرف المخفية (zero-width) والتشكيل والتطويل
+    text = re.sub(r"[\u200b-\u200f\ufeff\u064B-\u065F\u0670\u0640]", "", text)
     text = text.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
     text = text.replace("ة", "ه").replace("ى", "ي")
     text = re.sub(r"(.)\1{2,}", r"\1", text)  # تقليص الحروف المكررة 3+ مرات
     return text
 
 
-def _compile_bad_word(word: str) -> re.Pattern:
+def strip_bypass(text: str) -> str:
+    """إزالة المسافات والنقاط والرموز لي يستعملوها للتهرب مثل (ق.ح.ب.ة أو ق ح ب ة)"""
+    return re.sub(r"[\s\.\-_*,/\\|~!@#$%^&*()+=]+", "", normalize_text(text))
+
+
+def _compile_bad_word(word: str) -> tuple[re.Pattern, bool]:
     norm_w = normalize_text(word)
-    # الكلمات العربية القوية (4+ حروف) تتطابق حتى لو لصقوها في بعض مثل "قحبةقحبة"
     is_arabic = any("\u0600" <= c <= "\u06FF" for c in norm_w)
     if is_arabic and len(norm_w) >= 4:
-        return re.compile(re.escape(norm_w), re.IGNORECASE)
-    return re.compile(rf"(?<!\w){re.escape(norm_w)}(?!\w)", re.IGNORECASE)
+        return re.compile(re.escape(norm_w), re.IGNORECASE), True
+    return re.compile(rf"(?<!\w){re.escape(norm_w)}(?!\w)", re.IGNORECASE), False
 
 
-BAD_WORD_PATTERNS = [(word, _compile_bad_word(word)) for word in BAD_WORDS]
+BAD_WORD_PATTERNS = [(word, *_compile_bad_word(word)) for word in BAD_WORDS]
 
 
 def find_bad_word(text: str) -> str | None:
-    """البحث عن كلمة سيئة وإرجاعها أو None"""
+    """البحث عن كلمة سيئة (مع كشف محاولات التهرب بالمسافات والرموز)"""
     norm = normalize_text(text)
-    for word, pattern in BAD_WORD_PATTERNS:
+    collapsed = strip_bypass(text)
+    for word, pattern, check_collapsed in BAD_WORD_PATTERNS:
         if pattern.search(norm):
+            return word
+        if check_collapsed and pattern.search(collapsed):
             return word
     return None
 
@@ -327,12 +335,13 @@ async def ai_moderate_message(message: discord.Message):
             return
 
         mod_prompt = (
-            "صنّف هاد الرسالة من شات ديسكورد جزائري حسب خطورة السب/الشتم فيها.\n"
+            "أنت مشرف ذكي تفهم كل اللهجات (الجزائرية، المغربية، التونسية، الخليجية، المصرية، العربيزي، الفرنسية، الإنجليزية).\n"
+            "صنّف هاد الرسالة حسب خطورة السب/الشتم أو التهرب من الفلتر (مثل كتابة حروف متفرقة أو أرقام بدل حروف):\n"
             "- NONE: كلام عادي ما فيهش سب.\n"
             "- MILD: سب خفيف أو عادي في الهدرة (مثل: كلب، حمار، غبي، قود، قوده، تافه، بغل).\n"
-            "- MEDIUM: سب متوسط مهين أو لعن أو سب ديني/أخلاقي.\n"
-            "- HIGH: سب قوي جداً أو فاحش أو قذف (مثل: قحبة، شرموطة، منيوك، نيك، سب الوالدين/العرض).\n"
-            "جاوب بكلمة واحدة فقط من هادو: NONE أو MILD أو MEDIUM أو HIGH\n\n"
+            "- MEDIUM: سب متوسط مهين أو لعن أو إهانة واضحة.\n"
+            "- HIGH: سب قوي جداً أو فاحش أو قذف أو سب الوالدين/العرض (مثل: قحبة، شرموطة، منيوك، نيك، زبي، ولد القحبة، fdp، ntm، fuck).\n"
+            "جاوب بكلمة واحدة فقط: NONE أو MILD أو MEDIUM أو HIGH\n\n"
             f"الرسالة: {clean[:300]}"
         )
         res = None
@@ -957,9 +966,17 @@ async def set_log_channel(ctx, channel: str = None):
         await ctx.send("❌ هاد الروم ما كايناش في السيرفر!")
         return
 
+    perms = target_ch.permissions_for(ctx.guild.me)
+    if not (perms.view_channel and perms.send_messages and perms.embed_links):
+        await ctx.send(
+            f"⚠️ حددت {target_ch.mention}، بصح **ما عنديش صلاحية ندخل أو نكتب فيها!**\n"
+            f"ادخل لإعدادات {target_ch.mention} وأعطيني صلاحية: `View Channel` و `Send Messages` و `Embed Links`."
+        )
+    else:
+        await ctx.send(f"✅ تمام! أي واحد يسب في السيرفر راح نبعث كلامو وتقريرو في {target_ch.mention} 🚨")
+
     cfg["log_channel_id"] = ch_id
     save_mod_config(mod_configs)
-    await ctx.send(f"✅ تمام! أي واحد يسب في السيرفر راح نبعث كلامو وتقريرو في {target_ch.mention} 🚨")
 
 
 @bot.command(name="settimeout", aliases=["تايم_اوت", "مدة_التايم"])
@@ -1005,6 +1022,16 @@ async def set_delete_message(ctx, choice: str = None):
         await ctx.send("✅ تمام! كي واحد يسب **راح تتحذف رسالتو** مباشرة 🗑️")
     else:
         await ctx.send("✅ تمام! كي واحد يسب **ما تتحذفش رسالتو** (تبقى في الشات) 📝")
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    """تجاهل الأوامر غير الموجودة بدل طباعة أخطاء في الكونسول"""
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, commands.CheckFailure):
+        return
+    print(f"[CMD ERROR] {error}", flush=True)
 
 
 # ─────────────────────────────────────────────────────────
