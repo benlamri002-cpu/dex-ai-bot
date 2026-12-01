@@ -158,10 +158,16 @@ def normalize_text(text: str) -> str:
     return text
 
 
-BAD_WORD_PATTERNS = [
-    (word, re.compile(rf"(?<!\w){re.escape(normalize_text(word))}(?!\w)", re.IGNORECASE))
-    for word in BAD_WORDS
-]
+def _compile_bad_word(word: str) -> re.Pattern:
+    norm_w = normalize_text(word)
+    # الكلمات العربية القوية (4+ حروف) تتطابق حتى لو لصقوها في بعض مثل "قحبةقحبة"
+    is_arabic = any("\u0600" <= c <= "\u06FF" for c in norm_w)
+    if is_arabic and len(norm_w) >= 4:
+        return re.compile(re.escape(norm_w), re.IGNORECASE)
+    return re.compile(rf"(?<!\w){re.escape(norm_w)}(?!\w)", re.IGNORECASE)
+
+
+BAD_WORD_PATTERNS = [(word, _compile_bad_word(word)) for word in BAD_WORDS]
 
 
 def find_bad_word(text: str) -> str | None:
@@ -329,11 +335,20 @@ async def ai_moderate_message(message: discord.Message):
             "جاوب بكلمة واحدة فقط من هادو: NONE أو MILD أو MEDIUM أو HIGH\n\n"
             f"الرسالة: {clean[:300]}"
         )
-        res = await asyncio.to_thread(
-            ai_model.generate_content,
-            mod_prompt,
-            request_options={"retry": None, "timeout": 8},
-        )
+        res = None
+        for _ in range(min(3, len(GEMINI_API_KEYS))):
+            try:
+                res = await asyncio.to_thread(
+                    ai_model.generate_content,
+                    mod_prompt,
+                    request_options={"retry": None, "timeout": 8},
+                )
+                break
+            except Exception as err:
+                if any(k in str(err).lower() for k in ("quota", "rate", "429", "resource", "503", "timeout")):
+                    ai_model = rotate_key()
+                else:
+                    return
         if not res or not res.text:
             return
         verdict = res.text.strip().upper()
