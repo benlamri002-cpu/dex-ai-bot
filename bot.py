@@ -79,9 +79,16 @@ ai_model = create_model(GEMINI_API_KEYS[0])
 # تخزين المحادثات + تتبع الشات العام + إعدادات الموديريشن
 # ─────────────────────────────────────────────────────────
 user_chats = {}
+user_last_msg_time = {}       # آخر وقت تكلم فيه كل مستخدم (باش ما يجبدش مواضيع قديمة)
 user_cooldowns = {}           # منع السبام لكل مستخدم
 processed_message_ids = deque(maxlen=500)  # منع الرد مرتين على نفس الرسالة
 USER_COOLDOWN_SECONDS = 3     # ثواني بين كل طلب للعضو
+CHAT_RESET_IDLE_SECONDS = 900 # 15 دقيقة خمول = بداية موضوع جديد
+GREETING_WORDS = {
+    "اهلا", "اهلين", "سلام", "السلام عليكم", "سلام عليكم", "هلا",
+    "مرحبا", "صباح الخير", "مساء الخير", "salam", "salut", "bonjour",
+    "hi", "hello", "hey", "wach", "cv", "labas", "لاباس",
+}
 channel_message_buffer = defaultdict(list)  # آخر رسائل كل شانل
 AUTO_CHAT_MSG_COUNT = 6       # بعد كم رسالة يدخل المحادثة
 AUTO_CHAT_COOLDOWN = 120      # ثواني بين كل تدخل تلقائي
@@ -209,8 +216,8 @@ async def on_ready():
     await bot.change_presence(status=discord.Status.online, activity=activity)
 
 
-async def handle_server_bad_word(message: discord.Message, matched_word: str):
-    """معالجة السب في السيرفر: حذف اختياري + تايم أوت + إرسال اللوغ لروم مخصصة"""
+async def handle_server_bad_word(message: discord.Message, matched_word: str, severity: str = "قوي"):
+    """معالجة السب المتوسط/القوي في السيرفر: حذف + تايم أوت + لوق"""
     mod_cfg = get_guild_mod(message.guild.id)
     timeout_minutes = mod_cfg.get("timeout_minutes", 10)
     delete_msg = mod_cfg.get("delete_message", True)
@@ -236,7 +243,7 @@ async def handle_server_bad_word(message: discord.Message, matched_word: str):
         try:
             await message.author.timeout(
                 timedelta(minutes=timeout_minutes),
-                reason=f"كلام غير لائق ({matched_word})",
+                reason=f"سب ({severity}): {matched_word}",
             )
             actions_taken.append(f"⏳ تايم أوت: {timeout_minutes} دقيقة")
         except discord.Forbidden:
@@ -250,7 +257,7 @@ async def handle_server_bad_word(message: discord.Message, matched_word: str):
     try:
         timeout_note = f" (تايم أوت {timeout_minutes} د)" if any("تايم أوت:" in a for a in actions_taken) else ""
         await message.channel.send(
-            f"⛔ {message.author.mention} احترم روحك يا خويا! ممنوع السب هنا{timeout_note}.",
+            f"⛔ {message.author.mention} احترم روحك يا خويا! ممنوع هاد الكلام هنا{timeout_note}.",
             delete_after=7,
         )
     except Exception:
@@ -266,9 +273,10 @@ async def handle_server_bad_word(message: discord.Message, matched_word: str):
                 log_channel = None
 
         if log_channel:
+            sev_badge = "🔴 قوي" if severity == "قوي" else "🟠 متوسط"
             embed = discord.Embed(
-                title="🚨 رصد كلام غير لائق (سب/شتم)",
-                color=0xE74C3C,
+                title=f"🚨 رصد سب ({sev_badge})",
+                color=0xE74C3C if severity == "قوي" else 0xE67E22,
                 timestamp=datetime.now(),
             )
             embed.add_field(
@@ -282,8 +290,8 @@ async def handle_server_bad_word(message: discord.Message, matched_word: str):
                 inline=True,
             )
             embed.add_field(
-                name="🔍 الكلمة المرصودة",
-                value=f"||{matched_word}||",
+                name="⚠️ الخطورة / السبب",
+                value=f"{sev_badge}\n||{matched_word}||",
                 inline=True,
             )
             content_preview = original_content[:1000] if original_content else "—"
@@ -297,11 +305,44 @@ async def handle_server_bad_word(message: discord.Message, matched_word: str):
                 value="\n".join(actions_taken),
                 inline=False,
             )
-            embed.set_footer(text="نظام الحماية | Dex AI")
+            embed.set_footer(text="نظام الحماية الذكي | Dex AI")
             try:
                 await log_channel.send(embed=embed)
             except Exception as e:
                 print(f"[MOD-LOG ERROR] {e}", flush=True)
+
+
+async def ai_moderate_message(message: discord.Message):
+    """فحص ذكي بالـ AI في الخلفية لتصنيف خطورة السب (خفيف مسموح، متوسط/قوي يتعاقب)"""
+    global ai_model
+    try:
+        clean = re.sub(r"<@!?\d+>", "", message.content).strip()
+        if len(clean) < 4 or clean.startswith("!"):
+            return
+
+        mod_prompt = (
+            "صنّف هاد الرسالة من شات ديسكورد جزائري حسب خطورة السب/الشتم فيها.\n"
+            "- NONE: كلام عادي ما فيهش سب.\n"
+            "- MILD: سب خفيف أو عادي في الهدرة (مثل: كلب، حمار، غبي، قود، قوده، تافه، بغل).\n"
+            "- MEDIUM: سب متوسط مهين أو لعن أو سب ديني/أخلاقي.\n"
+            "- HIGH: سب قوي جداً أو فاحش أو قذف (مثل: قحبة، شرموطة، منيوك، نيك، سب الوالدين/العرض).\n"
+            "جاوب بكلمة واحدة فقط من هادو: NONE أو MILD أو MEDIUM أو HIGH\n\n"
+            f"الرسالة: {clean[:300]}"
+        )
+        res = await asyncio.to_thread(
+            ai_model.generate_content,
+            mod_prompt,
+            request_options={"retry": None, "timeout": 8},
+        )
+        if not res or not res.text:
+            return
+        verdict = res.text.strip().upper()
+        if "HIGH" in verdict:
+            await handle_server_bad_word(message, "تصنيف AI: سب قوي", severity="قوي")
+        elif "MEDIUM" in verdict:
+            await handle_server_bad_word(message, "تصنيف AI: سب متوسط", severity="متوسط")
+    except Exception:
+        pass
 
 
 async def maybe_add_reaction(message: discord.Message):
@@ -425,13 +466,15 @@ async def on_message(message: discord.Message):
     processed_message_ids.append(message.id)
 
     # ═══════════════════════════════════════════
-    # 🛡️ فحص السب في السيرفر كامل (قبل كل شي)
+    # 🛡️ فحص السب في السيرفر كامل (متوسط/قوي فقط)
     # ═══════════════════════════════════════════
-    if message.guild and message.content:
+    if message.guild and message.content and not message.content.strip().startswith("!"):
         matched_word = find_bad_word(message.content)
         if matched_word:
-            await handle_server_bad_word(message, matched_word)
+            await handle_server_bad_word(message, matched_word, severity="قوي")
             return
+        # فحص ذكي بالـ AI في الخلفية لاكتشاف أي سب متوسط/قوي غير موجود في القائمة
+        asyncio.create_task(ai_moderate_message(message))
 
     # ═══════════════════════════════════════════
     # 🔍 تحديد نوع التفاعل (جلب الرسالة المردود عليها مرة واحدة فقط)
@@ -545,6 +588,16 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
     print(f"[MSG] {message.author.display_name} ({message.author.id}): {user_text[:60]}", flush=True)
     async with message.channel.typing():
         try:
+            now_ts = datetime.now().timestamp()
+            last_ts = user_last_msg_time.get(message.author.id, 0)
+            user_last_msg_time[message.author.id] = now_ts
+
+            # إذا بعت تحية جديدة أو فاتت 15 دقيقة خمول، نبداو محادثة نظيفة بلا مواضيع قديمة
+            clean_norm = normalize_text(user_text).strip().lower()
+            is_fresh_greeting = (clean_norm in GREETING_WORDS) and (ref_msg is None)
+            if is_fresh_greeting or (now_ts - last_ts > CHAT_RESET_IDLE_SECONDS):
+                user_chats.pop(message.author.id, None)
+
             is_new_chat = message.author.id not in user_chats
             chat = get_chat(message.author.id)
 
