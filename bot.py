@@ -52,7 +52,15 @@ safety_settings = [
 ]
 
 
-def create_model(api_key: str, model_name: str = "gemini-3.1-flash-lite"):
+FALLBACK_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-flash-latest",
+]
+SAFE_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True)
+
+
+def create_model(api_key: str, model_name: str = FALLBACK_MODELS[0]):
     """إنشاء موديل Gemini بمفتاح معين"""
     genai.configure(api_key=api_key)
     return genai.GenerativeModel(
@@ -63,13 +71,34 @@ def create_model(api_key: str, model_name: str = "gemini-3.1-flash-lite"):
     )
 
 
-def rotate_key(model_name: str = "gemini-3.1-flash-lite"):
+def rotate_key(model_name: str = FALLBACK_MODELS[0]):
     """تدوير المفتاح للمفتاح التالي"""
     global current_key_index
     current_key_index = (current_key_index + 1) % len(GEMINI_API_KEYS)
     new_key = GEMINI_API_KEYS[current_key_index]
-    print(f"🔄 تبديل المفتاح ← المفتاح #{current_key_index + 1}", flush=True)
+    print(f"🔄 تبديل المفتاح ← المفتاح #{current_key_index + 1} ({model_name})", flush=True)
     return create_model(new_key, model_name)
+
+
+def extract_response_text(response) -> tuple[str | None, bool]:
+    """استخراج النص بأمان من رد Gemini بدون كراش (يرجع النص + هل تم حظره بالسلامة)"""
+    try:
+        if response and getattr(response, "candidates", None):
+            cand = response.candidates[0]
+            parts = getattr(getattr(cand, "content", None), "parts", None) or []
+            texts = [p.text for p in parts if getattr(p, "text", None)]
+            if texts:
+                return "\n".join(texts).strip(), False
+            finish_reason = str(getattr(cand, "finish_reason", "")).upper()
+            if "SAFETY" in finish_reason or "PROHIBITED" in finish_reason:
+                return None, True
+        if response and getattr(response, "text", None):
+            return response.text.strip(), False
+    except ValueError:
+        return None, True
+    except Exception:
+        pass
+    return None, False
 
 
 # إعداد أول موديل
@@ -160,8 +189,10 @@ def normalize_text(text: str) -> str:
 
 
 def strip_bypass(text: str) -> str:
-    """إزالة المسافات والنقاط والرموز لي يستعملوها للتهرب مثل (ق.ح.ب.ة أو ق ح ب ة)"""
-    return re.sub(r"[\s\.\-_*,/\\|~!@#$%^&*()+=]+", "", normalize_text(text))
+    """إزالة المسافات والنقاط والرموز وفك تشفير الرموز البسيطة مثل (@->a, $->s, !->i)"""
+    norm = normalize_text(text)
+    norm = norm.replace("@", "a").replace("$", "s").replace("!", "i")
+    return re.sub(r"[\s\.\-_*,/\\|~#%^&*()+=]+", "", norm)
 
 
 def _compile_bad_word(word: str) -> tuple[re.Pattern, bool]:
@@ -327,20 +358,22 @@ async def handle_server_bad_word(message: discord.Message, matched_word: str, se
 
 
 async def ai_moderate_message(message: discord.Message):
-    """فحص ذكي بالـ AI في الخلفية لتصنيف خطورة السب (خفيف مسموح، متوسط/قوي يتعاقب)"""
+    """فحص ذكي بالـ AI في الخلفية لاكتشاف السب الجزائري وتشفيره (خفيف مسموح، متوسط/قوي يتعاقب)"""
     global ai_model
     try:
         clean = re.sub(r"<@!?\d+>", "", message.content).strip()
         if len(clean) < 4 or clean.startswith("!"):
             return
+        if normalize_text(clean).strip().lower() in GREETING_WORDS:
+            return
 
         mod_prompt = (
-            "أنت مشرف ذكي تفهم كل اللهجات (الجزائرية، المغربية، التونسية، الخليجية، المصرية، العربيزي، الفرنسية، الإنجليزية).\n"
-            "صنّف هاد الرسالة حسب خطورة السب/الشتم أو التهرب من الفلتر (مثل كتابة حروف متفرقة أو أرقام بدل حروف):\n"
+            "أنت مشرف ذكي تفهم اللهجة الجزائرية والمغاربية والعربية والفرنسية والإنجليزية وتفهم تشفيرات السب (أرقام بدل حروف مثل 3/7/9، حروف متفرقة، رموز، قلب حروف).\n"
+            "صنّف هاد الرسالة حسب خطورة السب الحقيقي:\n"
             "- NONE: كلام عادي ما فيهش سب.\n"
-            "- MILD: سب خفيف أو عادي في الهدرة (مثل: كلب، حمار، غبي، قود، قوده، تافه، بغل).\n"
-            "- MEDIUM: سب متوسط مهين أو لعن أو إهانة واضحة.\n"
-            "- HIGH: سب قوي جداً أو فاحش أو قذف أو سب الوالدين/العرض (مثل: قحبة، شرموطة، منيوك، نيك، زبي، ولد القحبة، fdp، ntm، fuck).\n"
+            "- MILD: سب خفيف أو عادي في الهدرة اليومية (مثل: كلب، حمار، غبي، قود، قوده، تافه، بغل).\n"
+            "- MEDIUM: سب متوسط مهين بالجزائرية أو لعن واضح.\n"
+            "- HIGH: سب قوي فاحش أو قذف أو سب الوالدين/العرض أو تشفير لسب قوي (مثل: قحبة، 9a7ba، منيوك، نيك، زبي، طبون، طحان، ولد القحبة، fdp، ntm).\n"
             "جاوب بكلمة واحدة فقط: NONE أو MILD أو MEDIUM أو HIGH\n\n"
             f"الرسالة: {clean[:300]}"
         )
@@ -358,13 +391,15 @@ async def ai_moderate_message(message: discord.Message):
                     ai_model = rotate_key()
                 else:
                     return
-        if not res or not res.text:
+
+        text, _ = extract_response_text(res)
+        if not text:
             return
-        verdict = res.text.strip().upper()
+        verdict = text.strip().upper()
         if "HIGH" in verdict:
-            await handle_server_bad_word(message, "تصنيف AI: سب قوي", severity="قوي")
+            await handle_server_bad_word(message, "تصنيف AI: سب جزائري قوي", severity="قوي")
         elif "MEDIUM" in verdict:
-            await handle_server_bad_word(message, "تصنيف AI: سب متوسط", severity="متوسط")
+            await handle_server_bad_word(message, "تصنيف AI: سب جزائري متوسط", severity="متوسط")
     except Exception:
         pass
 
@@ -388,6 +423,84 @@ async def maybe_add_reaction(message: discord.Message):
             await message.add_reaction(emoji)
         except Exception:
             pass
+
+
+SEARCH_TRIGGERS = (
+    "معنى كلمة", "وش معنتها", "واش معنتها", "ما معنى", "تعريف",
+    "ابحثلي على", "ابحث على", "ابحث عن", "ديرلي سيرش", "سيرش على",
+    "شكون هو", "شكون هي", "search ", "define ", "meaning of ",
+)
+
+
+def extract_search_query(text: str) -> str | None:
+    """استخراج كلمة أو موضوع البحث إذا طلب المستخدم بحث أو معنى كلمة"""
+    lower = text.lower().strip()
+    for trigger in SEARCH_TRIGGERS:
+        if trigger in lower:
+            q = re.sub(re.escape(trigger), "", text, flags=re.IGNORECASE).strip(" :؟?!،,-")
+            return q if q else text
+    return None
+
+
+def _sync_web_search(query: str) -> str:
+    """بحث مجاني سريع من ويكيبيديا العربية والإنجليزية و DuckDuckGo"""
+    snippets = []
+    headers = {"User-Agent": "DexAIBot/1.0"}
+
+    # 1. ويكيبيديا العربية
+    try:
+        r = requests.get(
+            "https://ar.wikipedia.org/w/api.php",
+            params={"action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": 2},
+            headers=headers,
+            timeout=5,
+        )
+        if r.status_code == 200:
+            for h in r.json().get("query", {}).get("search", []):
+                clean_snip = re.sub(r"<[^>]+>", "", h.get("snippet", "")).strip()
+                if clean_snip:
+                    snippets.append(f"- {h['title']}: {clean_snip}")
+    except Exception:
+        pass
+
+    # 2. ويكيبيديا الإنجليزية (لو ما لقاش نتائج كافية)
+    if not snippets:
+        try:
+            r = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={"action": "query", "list": "search", "srsearch": query, "format": "json", "srlimit": 2},
+                headers=headers,
+                timeout=5,
+            )
+            if r.status_code == 200:
+                for h in r.json().get("query", {}).get("search", []):
+                    clean_snip = re.sub(r"<[^>]+>", "", h.get("snippet", "")).strip()
+                    if clean_snip:
+                        snippets.append(f"- {h['title']}: {clean_snip}")
+        except Exception:
+            pass
+
+    # 3. DuckDuckGo Instant Answer
+    if not snippets:
+        try:
+            r = requests.get(
+                "https://api.duckduckgo.com/",
+                params={"q": query, "format": "json", "no_html": 1, "skip_disambig": 1},
+                headers=headers,
+                timeout=5,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                if data.get("AbstractText"):
+                    snippets.append(f"- {data['AbstractText']}")
+        except Exception:
+            pass
+
+    return "\n".join(snippets[:3])
+
+
+async def search_web_info(query: str) -> str:
+    return await asyncio.to_thread(_sync_web_search, query)
 
 
 IMAGE_TRIGGERS = (
@@ -637,47 +750,78 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
             if ref_msg and ref_msg.content:
                 reply_context = f" [رداً على: \"{ref_msg.content[:120]}\"]"
 
-            context_text = f"{channel_ctx}[المتحدث: {message.author.display_name}]{reply_context}: {user_text}"
+            # بحث سريع من الويب لو سأل عن معنى كلمة أو معلومة بحثية
+            search_ctx = ""
+            search_q = extract_search_query(user_text)
+            if search_q:
+                found = await search_web_info(search_q)
+                if found:
+                    search_ctx = f"\n[نتائج بحث موثوقة من الويب حول '{search_q}':\n{found}\nاستعملها باش تشرح المعنى بدقة وبالجزائرية]"
 
-            # محاولة الإرسال مع تدوير المفاتيح عند الخطأ (بدون حظر event loop)
+            context_text = f"{channel_ctx}[المتحدث: {message.author.display_name}]{reply_context}: {user_text}{search_ctx}"
+
+            # محاولة الإرسال مع تدوير المفاتيح + موديلات بديلة عند الخطأ
+            global ai_model
             reply_text = None
-            attempts = 0
+            was_safety_blocked = False
             last_error = None
-            while attempts < len(GEMINI_API_KEYS):
-                try:
-                    response = await asyncio.to_thread(
-                        chat.send_message,
-                        context_text,
-                        request_options={"retry": None, "timeout": 15},
-                    )
-                    reply_text = response.text
-                    break
-                except Exception as api_err:
-                    err_str = str(api_err).lower()
-                    if any(k in err_str for k in ("quota", "rate", "429", "resource", "timeout", "deadline", "503")):
-                        global ai_model
-                        old_history = list(chat.history) if chat else []
-                        ai_model = rotate_key()
-                        user_chats[message.author.id] = ai_model.start_chat(history=old_history)
-                        chat = user_chats[message.author.id]
-                        attempts += 1
-                        last_error = api_err
-                    else:
-                        raise api_err
 
-            if reply_text is None:
-                raise last_error or Exception("All API keys exhausted")
+            for model_name in FALLBACK_MODELS:
+                if model_name != FALLBACK_MODELS[0]:
+                    old_history = list(chat.history) if chat else []
+                    ai_model = create_model(GEMINI_API_KEYS[current_key_index], model_name)
+                    user_chats[message.author.id] = ai_model.start_chat(history=old_history)
+                    chat = user_chats[message.author.id]
+
+                attempts = 0
+                max_attempts = min(5, len(GEMINI_API_KEYS))
+                while attempts < max_attempts:
+                    try:
+                        response = await asyncio.to_thread(
+                            chat.send_message,
+                            context_text,
+                            request_options={"retry": None, "timeout": 15},
+                        )
+                        reply_text, was_safety_blocked = extract_response_text(response)
+                        if reply_text or was_safety_blocked:
+                            break
+                        raise Exception("Empty response from model")
+                    except Exception as api_err:
+                        err_str = str(api_err).lower()
+                        last_error = api_err
+                        if any(k in err_str for k in ("invalid", "history", "400", "content")):
+                            # إصلاح تاريخ المحادثة إذا تلف وإعادة المحاولة نظيفة
+                            user_chats.pop(message.author.id, None)
+                            chat = get_chat(message.author.id)
+                            attempts += 1
+                        elif any(k in err_str for k in ("quota", "rate", "429", "resource", "timeout", "deadline", "503", "500", "unavailable", "empty")):
+                            old_history = list(chat.history) if chat else []
+                            ai_model = rotate_key(model_name)
+                            user_chats[message.author.id] = ai_model.start_chat(history=old_history)
+                            chat = user_chats[message.author.id]
+                            attempts += 1
+                        else:
+                            break
+                if reply_text or was_safety_blocked:
+                    break
+
+            if was_safety_blocked:
+                await message.reply("⚠️ ما نقدرش نجاوب على هاد السؤال يا صاحبي. جرّب سؤال آخر! 🤔", allowed_mentions=SAFE_MENTIONS)
+                return
+
+            if not reply_text:
+                raise last_error or Exception("All models/keys failed")
 
             # تقسيم الرد إذا كان طويلاً
             if len(reply_text) > MAX_RESPONSE_LENGTH:
                 chunks = split_message(reply_text, MAX_RESPONSE_LENGTH)
                 for i, chunk in enumerate(chunks):
                     if i == 0:
-                        await message.reply(chunk)
+                        await message.reply(chunk, allowed_mentions=SAFE_MENTIONS)
                     else:
-                        await message.channel.send(chunk)
+                        await message.channel.send(chunk, allowed_mentions=SAFE_MENTIONS)
             else:
-                await message.reply(reply_text)
+                await message.reply(reply_text, allowed_mentions=SAFE_MENTIONS)
 
         except Exception as e:
             error_msg = str(e)
@@ -814,6 +958,7 @@ async def help_command(ctx):
         name="⚙️ الأوامر",
         value=(
             "`!help` / `!مساعدة` - هاد القائمة\n"
+            "`!بحث <كلمة>` / `!معنى` - بحث على معنى كلمة أو موضوع من الويب\n"
             "`!صورة <الوصف>` / `!imagine` - توليد صورة بالذكاء الاصطناعي\n"
             "`!info` / `!معلومات` - معلومات على البوت\n"
             "`!reset` / `!مسح` - مسح المحادثة\n"
@@ -883,6 +1028,18 @@ async def topics_command(ctx):
 
     embed.set_footer(text="صنعني Dex 🇩🇿 | منشنّي وسقسيني!")
     await ctx.send(embed=embed)
+
+
+@bot.command(name="search", aliases=["بحث", "معنى", "سيرش"])
+async def search_command(ctx, *, query: str = None):
+    """البحث عن معنى كلمة أو معلومة من الويب"""
+    if not query:
+        await ctx.reply("🔍 اكتب الكلمة أو الموضوع لي تحب نبحثلك عليه! مثال: `!معنى خوارزمية`")
+        return
+    if contains_bad_words(query) or is_exploit_request(query):
+        await ctx.reply("⛔ ما نقدرش نبحث على هاد الحاجة يا صاحبي.")
+        return
+    await generate_ai_reply(ctx.message, f"معنى كلمة {query}")
 
 
 @bot.command(name="imagine", aliases=["صورة", "img", "ارسم"])
