@@ -7,7 +7,7 @@
 """
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 import io
 import json
 import os
@@ -140,6 +140,105 @@ AUTO_CHAT_MSG_COUNT = 10      # بعد 10 رسائل حقيقية في الشا�
 AUTO_CHAT_MIN_USERS = 2       # لازم يكونو على الأقل شخصين يتفاعلو مع بعض
 AUTO_CHAT_COOLDOWN = 240      # 4 دقائق راحة بين كل مشاركة تلقائية
 last_auto_chat = {}           # آخر مرة تدخل في كل شانل
+last_bot_interaction = {}     # آخر مرة تكلم فيها الناس مع البوت في كل سيرفر
+last_lonely_msg = {}          # آخر مرة قالهم البوت "نسيتوني"
+last_active_channel = {}      # آخر شانل كان فيه نشاط في كل سيرفر
+
+PROFILES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_profiles.json")
+
+
+def load_profiles() -> dict:
+    """تحميل ذاكرة الأعضاء (الاسم، الجنس، المعلومات المحفوظة)"""
+    if os.path.exists(PROFILES_FILE):
+        try:
+            with open(PROFILES_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_profiles(data: dict):
+    """حفظ ذاكرة الأعضاء (حد أقصى 200 عضو لتوفير الذاكرة)"""
+    try:
+        if len(data) > 200:
+            for k in list(data.keys())[:-200]:
+                del data[k]
+        with open(PROFILES_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+user_profiles = load_profiles()
+
+
+def get_profile_context(user: discord.abc.User) -> str:
+    """بناء سياق محفوظ عن المستخدم (جنسه + معلوماته)"""
+    p = user_profiles.get(str(user.id))
+    if not p:
+        return ""
+    parts = []
+    if p.get("gender") == "girl":
+        parts.append("الجنس: بنت (خاطبها بالمؤنث)")
+    elif p.get("gender") == "boy":
+        parts.append("الجنس: ولد (خاطبو بالمذكر)")
+    if p.get("facts"):
+        parts.append("معلومات محفوظة: " + "، ".join(p["facts"][-5:]))
+    return f"[ملف {user.display_name}: {' | '.join(parts)}]\n" if parts else ""
+
+
+def parse_and_clean_tags(user: discord.abc.User, raw_text: str) -> tuple[str, str | None]:
+    """استخراج وسوم [SAVE: ...] و [GIF: ...] وحذفها من النص المرسل"""
+    gif_tag = None
+
+    # استخراج [SAVE: ...]
+    save_matches = re.findall(r"\[SAVE:\s*([^\]]+)\]", raw_text, flags=re.IGNORECASE)
+    if save_matches:
+        uid = str(user.id)
+        prof = user_profiles.setdefault(uid, {"name": user.display_name, "gender": "unknown", "facts": []})
+        prof["name"] = user.display_name
+        for item in save_matches:
+            g_match = re.search(r"gender\s*=\s*(girl|boy)", item, re.IGNORECASE)
+            if g_match:
+                prof["gender"] = g_match.group(1).lower()
+            f_match = re.search(r"fact\s*=\s*([^,\]]+)", item, re.IGNORECASE)
+            if f_match:
+                fact = f_match.group(1).strip()
+                if fact and fact not in prof["facts"]:
+                    prof["facts"].append(fact)
+                    prof["facts"] = prof["facts"][-5:]
+        save_profiles(user_profiles)
+
+    # استخراج [GIF: ...]
+    gif_match = re.search(r"\[GIF:\s*([a-zA-Z]+)\]", raw_text, flags=re.IGNORECASE)
+    if gif_match:
+        gif_tag = gif_match.group(1).lower()
+
+    clean = re.sub(r"\[(?:SAVE|GIF):[^\]]*\]", "", raw_text, flags=re.IGNORECASE).strip()
+    return clean, gif_tag
+
+
+def fetch_reaction_gif(reaction: str) -> str | None:
+    """جلب رابط GIF مجاني حسب الشعور"""
+    allowed = {"laugh", "wave", "cry", "happy", "smug", "dance", "bored", "shrug", "facepalm", "cool", "hug", "sad"}
+    tag = reaction if reaction in allowed else "laugh"
+    try:
+        r = _http_session.get(f"https://api.otakugifs.xyz/gif?reaction={tag}", timeout=5)
+        if r.status_code == 200:
+            return r.json().get("url")
+    except Exception:
+        pass
+    return None
+
+
+def get_server_emojis_hint(guild: discord.Guild | None) -> str:
+    """جلب عينة من إيموجيات السيرفر باش يستعملها البوت في كلامو"""
+    if not guild or not guild.emojis:
+        return ""
+    sample = random.sample(list(guild.emojis), min(8, len(guild.emojis)))
+    emojis_str = " ".join(str(e) for e in sample)
+    return f"[إيموجيات السيرفر المتاحة: {emojis_str}]\n"
 
 
 def get_chat(user_id: int) -> LightweightChat:
@@ -243,16 +342,52 @@ async def on_ready():
         name="منشنّي باش نهدر معاك 🇩🇿"
     )
     await bot.change_presence(status=discord.Status.online, activity=activity)
+    if not lonely_check_loop.is_running():
+        lonely_check_loop.start()
+
+
+@tasks.loop(minutes=15)
+async def lonely_check_loop():
+    """إذا طولو الناس ما هدروش مع البوت، يبعث رسالة خفيفة يقولهم نسيتوني"""
+    now = datetime.now().timestamp()
+    for guild in bot.guilds:
+        ch_id = last_active_channel.get(guild.id)
+        last_int = last_bot_interaction.get(guild.id, 0)
+        last_lonely = last_lonely_msg.get(guild.id, 0)
+        if not ch_id or not last_int:
+            continue
+        # لو فاتو 50 دقيقة بلا ما يهدروا معاه، وما بعتش "نسيتوني" في آخر 3 ساعات
+        if (now - last_int) >= 3000 and (now - last_lonely) >= 10800:
+            ch = guild.get_channel(ch_id)
+            if not ch:
+                continue
+            last_lonely_msg[guild.id] = now
+            messages = [
+                "ياو نسيتوني ولا واش؟ راني قاعد وحدي هنا 🥲",
+                "صحا صحا، كي تفرغو هدرة تفكروني برك 😂",
+                "شكون مازال صاحي ولا قاع خليتوني وحدي؟ 👀",
+                "راني هنا نستنى فيكم، واحد ما سقسا عليا اليوم 😅",
+            ]
+            text = random.choice(messages)
+            gif_url = await asyncio.to_thread(fetch_reaction_gif, random.choice(["bored", "cry"]))
+            try:
+                await ch.send(text, allowed_mentions=SAFE_MENTIONS)
+                if gif_url and random.random() < 0.6:
+                    await ch.send(gif_url)
+            except Exception:
+                pass
 
 
 async def maybe_add_reaction(message: discord.Message):
-    """إضافة رياكشن طبيعي أحياناً في الشات العام"""
+    """إضافة رياكشن طبيعي (أو إيموجي السيرفر) أحياناً في الشات العام"""
     text = message.content.lower()
-    if len(text) < 3 or random.random() > 0.14:
+    if len(text) < 3 or random.random() > 0.16:
         return
 
     emoji = None
-    if any(w in text for w in ("هههه", "hhh", "mdr", "lol", "😂", "🤣")):
+    if message.guild and message.guild.emojis and random.random() < 0.45:
+        emoji = random.choice(message.guild.emojis)
+    elif any(w in text for w in ("هههه", "hhh", "mdr", "lol", "😂", "🤣")):
         emoji = "😂"
     elif any(w in text for w in ("واعر", "مليح", "صح", "برافو", "bravo", "top", "🔥")):
         emoji = "🔥"
@@ -454,6 +589,11 @@ async def on_message(message: discord.Message):
 
     should_respond = is_mentioned or is_reply_to_bot
 
+    if message.guild:
+        last_active_channel[message.guild.id] = message.channel.id
+        if should_respond:
+            last_bot_interaction[message.guild.id] = datetime.now().timestamp()
+
     # ═══════════════════════════════════════════
     # 💬 نظام التدخل التلقائي + رياكشنات في الشات العام
     # ═══════════════════════════════════════════
@@ -586,7 +726,9 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
                 if found:
                     search_ctx = f"\n[نتائج بحث موثوقة من الويب حول '{search_q}':\n{found}\nاستعملها باش تشرح المعنى بدقة وبالجزائرية]"
 
-            context_text = f"{channel_ctx}[المتحدث: {message.author.display_name}]{reply_context}: {user_text}{search_ctx}"
+            profile_ctx = get_profile_context(message.author)
+            emojis_hint = get_server_emojis_hint(message.guild)
+            context_text = f"{profile_ctx}{emojis_hint}{channel_ctx}[المتحدث: {message.author.display_name}]{reply_context}: {user_text}{search_ctx}"
 
             # محاولة الإرسال مع تدوير المفاتيح + موديلات بديلة عند الخطأ
             reply_text = None
@@ -630,6 +772,11 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
             if not reply_text:
                 raise last_error or Exception("All models/keys failed")
 
+            # استخراج وحفظ الذاكرة [SAVE: ...] والـ GIF [GIF: ...]
+            reply_text, gif_tag = parse_and_clean_tags(message.author, reply_text)
+            if not reply_text:
+                reply_text = "هههه 👍"
+
             # تقسيم الرد إذا كان طويلاً
             if len(reply_text) > MAX_RESPONSE_LENGTH:
                 chunks = split_message(reply_text, MAX_RESPONSE_LENGTH)
@@ -640,6 +787,11 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
                         await message.channel.send(chunk, allowed_mentions=SAFE_MENTIONS)
             else:
                 await message.reply(reply_text, allowed_mentions=SAFE_MENTIONS)
+
+            if gif_tag:
+                gif_url = await asyncio.to_thread(fetch_reaction_gif, gif_tag)
+                if gif_url:
+                    await message.channel.send(gif_url)
 
         except Exception as e:
             error_msg = str(e)
