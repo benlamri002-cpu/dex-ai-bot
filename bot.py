@@ -774,7 +774,7 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
                     chat = user_chats[message.author.id]
 
                 attempts = 0
-                max_attempts = min(5, len(GEMINI_API_KEYS))
+                max_attempts = len(GEMINI_API_KEYS)
                 while attempts < max_attempts:
                     try:
                         response = await asyncio.to_thread(
