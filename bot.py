@@ -35,7 +35,7 @@ from config import (
 current_key_index = 0
 
 GENERATION_CONFIG = {
-    "temperature": 0.78,
+    "temperature": 0.85,
     "topP": 0.92,
     "topK": 40,
     "maxOutputTokens": 500,
@@ -240,6 +240,20 @@ def fetch_reaction_gif(reaction: str) -> str | None:
     except Exception:
         pass
     return None
+
+
+BOT_MOODS = [
+    "مزاجك دروك: ضاحك وتحب الطقطقة والميمز الخفيفة",
+    "مزاجك دروك: رايق واجتماعي وتحب تقصّر مع صحابك",
+    "مزاجك دروك: فضولي وتحب تناقش وتسمع آراءهم",
+    "مزاجك دروك: فكاهي وترد السخرية بذكاء وابتكار",
+    "مزاجك دروك: متحمس وعندك طاقة إيجابية",
+]
+
+
+def get_bot_mood_hint() -> str:
+    """إعطاء مزاج متنوع للبوت باش ما يكررش نفس الأسلوب"""
+    return f"[{random.choice(BOT_MOODS)}]\n"
 
 
 def get_server_emojis_hint(guild: discord.Guild | None) -> str:
@@ -757,7 +771,8 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
 
             profile_ctx = get_profile_context(message.author)
             emojis_hint = get_server_emojis_hint(message.guild)
-            context_text = f"{profile_ctx}{emojis_hint}{channel_ctx}[المتحدث: {message.author.display_name}]{reply_context}: {user_text}{search_ctx}"
+            mood_hint = get_bot_mood_hint()
+            context_text = f"{mood_hint}{profile_ctx}{emojis_hint}{channel_ctx}[المتحدث: {message.author.display_name}]{reply_context}: {user_text}{search_ctx}"
 
             # محاولة الإرسال مع تدوير المفاتيح + موديلات بديلة عند الخطأ
             reply_text = None
