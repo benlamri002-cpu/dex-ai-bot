@@ -463,6 +463,7 @@ async def on_message(message: discord.Message):
         if len(clean_msg) >= 3 and not clean_msg.startswith("!"):
             channel_id = message.channel.id
             channel_message_buffer[channel_id].append({
+                "msg": message,
                 "author_id": message.author.id,
                 "author": message.author.display_name,
                 "content": clean_msg,
@@ -659,63 +660,101 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
 
 
 async def auto_chat_respond(channel, channel_id: int):
-    """البوت يتدخل تلقائياً بشكل متفرق لما يلاحظ تفاعل بين الناس في الشات العام"""
+    """البوت يتدخل تلقائياً كإنسان حقيقي: يفهم السياق، يرد على رسالة معينة أو يشارك في الشات"""
     try:
-        messages_data = channel_message_buffer.get(channel_id, [])
-        if not messages_data:
+        recent_msgs = channel_message_buffer.get(channel_id, [])[-12:]
+        if not recent_msgs:
             return
 
-        # تجميع آخر 12 رسالة كسياق واضح
         conversation = "\n".join(
-            f"- {m['author']}: {m['content']}"
-            for m in messages_data[-12:]
+            f"[{i}] {m['author']}: {m['content']}"
+            for i, m in enumerate(recent_msgs)
         )
 
         prompt = (
             f"{SYSTEM_PROMPT}\n\n"
             f"---\n"
-            f"راك تقرا في محادثة شات عام بين أعضاء السيرفر. افهم مليح الموضوع لي راهم يهدرو فيه قبل ما تجاوب.\n"
-            f"- شارك بتعليق واحد ذكي، طبيعي، ومختصر (جملة أو جملتين فقط) في صلب الموضوع بالجزائرية.\n"
-            f"- تفاعل مع كلامهم مباشرة (أو امزح معاهم على حساب السياق)، وما تخرجش على الموضوع.\n\n"
-            f"المحادثة الحالية:\n{conversation}\n\n"
-            f"تعليقك الطبيعي والمختصر:"
+            f"راك في شات عام مع صحابك. اقرا هاد المحادثة مليح وافهم واش راهم يهدرو:\n"
+            f"{conversation}\n\n"
+            f"تصرّف كيما إنسان حقيقي في الشات:\n"
+            f"- لو حاب ترد على رسالة شخص معيّن (نكتة، سؤال، رأي)، اكتب بالضبط: REPLY <رقم الرسالة>: <ردك بالجزائرية>\n"
+            f"- لو حاب تعلّق تعليق عام على الموضوع، اكتب بالضبط: CHAT: <تعليقك بالجزائرية>\n"
+            f"- لو الهدرة ما تستاهلش التدخل أو كلام فارغ، اكتب فقط: SKIP\n"
+            f"ملاحظة: خلي ردك قصير وطبيعي (جملة أو جملتين فقط، بلا تكلف، وفي صلب الموضوع)."
         )
 
-        reply_text = None
-        attempts = 0
-        while attempts < min(5, len(GEMINI_API_KEYS)):
-            try:
-                reply_text, _ = await asyncio.to_thread(
-                    generate_one_shot,
-                    prompt,
-                    FALLBACK_MODELS[0],
-                    12,
-                )
+        raw_reply = None
+        for model_name in FALLBACK_MODELS:
+            attempts = 0
+            while attempts < min(4, len(GEMINI_API_KEYS)):
+                try:
+                    raw_reply, _ = await asyncio.to_thread(
+                        generate_one_shot,
+                        prompt,
+                        model_name,
+                        12,
+                    )
+                    if raw_reply:
+                        break
+                except Exception as api_err:
+                    err_str = str(api_err).lower()
+                    if any(k in err_str for k in ("quota", "rate", "429", "resource", "timeout", "deadline", "503", "500")):
+                        rotate_key(model_name)
+                        attempts += 1
+                    else:
+                        break
+            if raw_reply:
                 break
-            except Exception as api_err:
-                err_str = str(api_err).lower()
-                if any(k in err_str for k in ("quota", "rate", "429", "resource", "timeout", "deadline", "503")):
-                    rotate_key()
-                    attempts += 1
-                else:
-                    return  # إذا خطأ آخر ما يتدخلش
 
-        if reply_text:
-            if len(reply_text) > 400:
-                reply_text = reply_text[:397] + "..."
-            async with channel.typing():
-                await asyncio.sleep(random.uniform(1.5, 3.0))
+        if not raw_reply:
+            return
+
+        raw_reply = raw_reply.strip()
+        if raw_reply.upper().startswith("SKIP"):
+            return
+
+        target_msg = None
+        reply_text = raw_reply
+
+        m_reply = re.match(r"^REPLY\s+(\d+)\s*:\s*(.+)$", raw_reply, re.IGNORECASE | re.DOTALL)
+        m_chat = re.match(r"^CHAT\s*:\s*(.+)$", raw_reply, re.IGNORECASE | re.DOTALL)
+        if m_reply:
+            idx = int(m_reply.group(1))
+            reply_text = m_reply.group(2).strip()
+            if 0 <= idx < len(recent_msgs):
+                target_msg = recent_msgs[idx].get("msg")
+        elif m_chat:
+            reply_text = m_chat.group(1).strip()
+
+        if not reply_text:
+            return
+        if len(reply_text) > 400:
+            reply_text = reply_text[:397] + "..."
+
+        # كتابة طبيعية بسرعة إنسان
+        delay = min(4.0, 1.0 + len(reply_text) * 0.025)
+        async with channel.typing():
+            await asyncio.sleep(delay)
+
+        if target_msg:
+            try:
+                await target_msg.reply(reply_text, mention_author=False, allowed_mentions=SAFE_MENTIONS)
+            except Exception:
+                await channel.send(reply_text, allowed_mentions=SAFE_MENTIONS)
+        else:
             await channel.send(reply_text, allowed_mentions=SAFE_MENTIONS)
-            # تصفير العداد مع الاحتفاظ بآخر رسالتين + رد البوت كسياق لو واحد رد عليه
-            channel_message_buffer[channel_id] = channel_message_buffer[channel_id][-2:] + [{
-                "author_id": None,
-                "author": bot.user.display_name,
-                "content": reply_text,
-                "time": datetime.now().strftime('%H:%M'),
-            }]
+
+        # حفظ رد البوت في السياق ومسح القديم
+        channel_message_buffer[channel_id] = channel_message_buffer[channel_id][-2:] + [{
+            "msg": None,
+            "author_id": None,
+            "author": bot.user.display_name,
+            "content": reply_text,
+            "time": datetime.now().strftime('%H:%M'),
+        }]
 
     except Exception as e:
-        print(f"[AUTO-CHAT ERROR] {e}")
+        print(f"[AUTO-CHAT ERROR] {e}", flush=True)
 
 
 def split_message(text: str, max_length: int) -> list:
