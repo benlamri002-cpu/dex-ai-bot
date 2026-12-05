@@ -8,9 +8,6 @@
 
 import discord
 from discord.ext import commands
-import google.generativeai as genai  # noqa: W0611
-import warnings
-warnings.filterwarnings("ignore", category=FutureWarning)
 import io
 import json
 import os
@@ -33,24 +30,23 @@ from config import (
 )
 
 # ─────────────────────────────────────────────────────────
-# 🔄 نظام تدوير مفاتيح API
+# 🔄 نظام تدوير مفاتيح API (REST خفيف جداً للرام 256MB)
 # ─────────────────────────────────────────────────────────
 current_key_index = 0
 
-generation_config = genai.GenerationConfig(
-    temperature=0.6,
-    top_p=0.9,
-    top_k=40,
-    max_output_tokens=600,
-)
+GENERATION_CONFIG = {
+    "temperature": 0.6,
+    "topP": 0.9,
+    "topK": 40,
+    "maxOutputTokens": 600,
+}
 
-safety_settings = [
+SAFETY_SETTINGS = [
     {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_MEDIUM_AND_ABOVE"},
     {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_MEDIUM_AND_ABOVE"},
     {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_MEDIUM_AND_ABOVE"},
     {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_MEDIUM_AND_ABOVE"},
 ]
-
 
 FALLBACK_MODELS = [
     "gemini-3.1-flash-lite",
@@ -58,51 +54,72 @@ FALLBACK_MODELS = [
     "gemini-flash-latest",
 ]
 SAFE_MENTIONS = discord.AllowedMentions(everyone=False, roles=False, users=True)
+_http_session = requests.Session()
 
 
-def create_model(api_key: str, model_name: str = FALLBACK_MODELS[0]):
-    """إنشاء موديل Gemini بمفتاح معين"""
-    genai.configure(api_key=api_key)
-    return genai.GenerativeModel(
-        model_name=model_name,
-        generation_config=generation_config,
-        safety_settings=safety_settings,
-        system_instruction=SYSTEM_PROMPT,
-    )
+def gemini_rest_call(api_key: str, model_name: str, contents: list, system_text: str | None = None, timeout: int = 15) -> tuple[str | None, bool]:
+    """استدعاء Gemini REST API مباشرة بدون مكتبات ثقيلة (يحافظ على الرام)"""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+    payload = {
+        "contents": contents,
+        "generationConfig": GENERATION_CONFIG,
+        "safetySettings": SAFETY_SETTINGS,
+    }
+    if system_text:
+        payload["system_instruction"] = {"parts": [{"text": system_text}]}
 
+    resp = _http_session.post(url, json=payload, timeout=timeout)
+    if resp.status_code != 200:
+        raise Exception(f"HTTP {resp.status_code}: {resp.text[:250]}")
 
-def rotate_key(model_name: str = FALLBACK_MODELS[0]):
-    """تدوير المفتاح للمفتاح التالي"""
-    global current_key_index
-    current_key_index = (current_key_index + 1) % len(GEMINI_API_KEYS)
-    new_key = GEMINI_API_KEYS[current_key_index]
-    print(f"🔄 تبديل المفتاح ← المفتاح #{current_key_index + 1} ({model_name})", flush=True)
-    return create_model(new_key, model_name)
+    data = resp.json()
+    cands = data.get("candidates") or []
+    if not cands:
+        prompt_fb = data.get("promptFeedback", {})
+        if prompt_fb.get("blockReason"):
+            return None, True
+        return None, False
 
+    cand = cands[0]
+    parts = cand.get("content", {}).get("parts") or []
+    texts = [p.get("text", "") for p in parts if p.get("text")]
+    if texts:
+        return "\n".join(texts).strip(), False
 
-def extract_response_text(response) -> tuple[str | None, bool]:
-    """استخراج النص بأمان من رد Gemini بدون كراش (يرجع النص + هل تم حظره بالسلامة)"""
-    try:
-        if response and getattr(response, "candidates", None):
-            cand = response.candidates[0]
-            parts = getattr(getattr(cand, "content", None), "parts", None) or []
-            texts = [p.text for p in parts if getattr(p, "text", None)]
-            if texts:
-                return "\n".join(texts).strip(), False
-            finish_reason = str(getattr(cand, "finish_reason", "")).upper()
-            if "SAFETY" in finish_reason or "PROHIBITED" in finish_reason:
-                return None, True
-        if response and getattr(response, "text", None):
-            return response.text.strip(), False
-    except ValueError:
+    finish = str(cand.get("finishReason", "")).upper()
+    if "SAFETY" in finish or "PROHIBITED" in finish:
         return None, True
-    except Exception:
-        pass
     return None, False
 
 
-# إعداد أول موديل
-ai_model = create_model(GEMINI_API_KEYS[0])
+class LightweightChat:
+    """محادثة خفيفة تخزن آخر 16 رسالة فقط لتوفير الذاكرة"""
+    def __init__(self, history: list | None = None):
+        self.history = list(history) if history else []
+
+    def send_message(self, user_text: str, api_key: str, model_name: str, timeout: int = 15) -> tuple[str | None, bool]:
+        new_contents = self.history + [{"role": "user", "parts": [{"text": user_text}]}]
+        text, blocked = gemini_rest_call(api_key, model_name, new_contents, system_text=SYSTEM_PROMPT, timeout=timeout)
+        if text:
+            self.history.append({"role": "user", "parts": [{"text": user_text}]})
+            self.history.append({"role": "model", "parts": [{"text": text}]})
+            if len(self.history) > 16:
+                self.history = self.history[-16:]
+        return text, blocked
+
+
+def rotate_key(model_name: str = FALLBACK_MODELS[0]) -> str:
+    """تدوير المفتاح للمفتاح التالي"""
+    global current_key_index
+    current_key_index = (current_key_index + 1) % len(GEMINI_API_KEYS)
+    print(f"🔄 تبديل المفتاح ← المفتاح #{current_key_index + 1} ({model_name})", flush=True)
+    return GEMINI_API_KEYS[current_key_index]
+
+
+def generate_one_shot(prompt: str, model_name: str = FALLBACK_MODELS[0], timeout: int = 10) -> tuple[str | None, bool]:
+    """طلب سريع بدون تاريخ محادثة"""
+    contents = [{"role": "user", "parts": [{"text": prompt}]}]
+    return gemini_rest_call(GEMINI_API_KEYS[current_key_index], model_name, contents, timeout=timeout)
 
 # ─────────────────────────────────────────────────────────
 # تخزين المحادثات + تتبع الشات العام + إعدادات الموديريشن
@@ -159,19 +176,20 @@ def get_guild_mod(guild_id: int) -> dict:
     return mod_configs[key]
 
 
-def get_chat(user_id: int):
-    """الحصول على محادثة المستخدم أو إنشاء واحدة جديدة"""
-    global ai_model
+def get_chat(user_id: int) -> LightweightChat:
+    """الحصول على محادثة المستخدم أو إنشاء واحدة جديدة (مع حد أقصى 100 مستخدم لتوفير الرام)"""
     if user_id not in user_chats:
-        user_chats[user_id] = ai_model.start_chat(history=[])
+        if len(user_chats) >= 100:
+            oldest_key = next(iter(user_chats))
+            del user_chats[oldest_key]
+        user_chats[user_id] = LightweightChat()
     return user_chats[user_id]
 
-def get_channel_chat(channel_id: int):
+def get_channel_chat(channel_id: int) -> LightweightChat:
     """محادثة خاصة بالشانل للتدخل التلقائي"""
-    global ai_model
     key = f"channel_{channel_id}"
     if key not in user_chats:
-        user_chats[key] = ai_model.start_chat(history=[])
+        user_chats[key] = LightweightChat()
     return user_chats[key]
 
 
@@ -359,7 +377,6 @@ async def handle_server_bad_word(message: discord.Message, matched_word: str, se
 
 async def ai_moderate_message(message: discord.Message):
     """فحص ذكي بالـ AI في الخلفية لاكتشاف السب الجزائري وتشفيره (خفيف مسموح، متوسط/قوي يتعاقب)"""
-    global ai_model
     try:
         clean = re.sub(r"<@!?\d+>", "", message.content).strip()
         if len(clean) < 4 or clean.startswith("!"):
@@ -377,22 +394,17 @@ async def ai_moderate_message(message: discord.Message):
             "جاوب بكلمة واحدة فقط: NONE أو MILD أو MEDIUM أو HIGH\n\n"
             f"الرسالة: {clean[:300]}"
         )
-        res = None
+        text = None
         for _ in range(min(3, len(GEMINI_API_KEYS))):
             try:
-                res = await asyncio.to_thread(
-                    ai_model.generate_content,
-                    mod_prompt,
-                    request_options={"retry": None, "timeout": 8},
-                )
+                text, _ = await asyncio.to_thread(generate_one_shot, mod_prompt, FALLBACK_MODELS[0], 8)
                 break
             except Exception as err:
                 if any(k in str(err).lower() for k in ("quota", "rate", "429", "resource", "503", "timeout")):
-                    ai_model = rotate_key()
+                    rotate_key()
                 else:
                     return
 
-        text, _ = extract_response_text(res)
         if not text:
             return
         verdict = text.strip().upper()
@@ -524,7 +536,6 @@ def extract_image_prompt(text: str) -> str | None:
 
 async def translate_to_image_prompt(user_prompt: str) -> str:
     """ترجمة وصف الصورة للإنجليزية عبر Gemini باش تطلع الصورة احترافية"""
-    global ai_model
     try:
         translate_prompt = (
             f"Translate and expand this image request into a concise, vivid English image generation prompt "
@@ -532,16 +543,12 @@ async def translate_to_image_prompt(user_prompt: str) -> str:
         )
         for _ in range(min(3, len(GEMINI_API_KEYS))):
             try:
-                res = await asyncio.to_thread(
-                    ai_model.generate_content,
-                    translate_prompt,
-                    request_options={"retry": None, "timeout": 10},
-                )
-                if res and res.text:
-                    return res.text.strip().splitlines()[0]
+                txt, _ = await asyncio.to_thread(generate_one_shot, translate_prompt, FALLBACK_MODELS[0], 10)
+                if txt:
+                    return txt.strip().splitlines()[0]
             except Exception as err:
                 if any(k in str(err).lower() for k in ("quota", "rate", "429", "resource", "503", "timeout")):
-                    ai_model = rotate_key()
+                    rotate_key()
                 else:
                     break
     except Exception:
@@ -761,28 +768,23 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
             context_text = f"{channel_ctx}[المتحدث: {message.author.display_name}]{reply_context}: {user_text}{search_ctx}"
 
             # محاولة الإرسال مع تدوير المفاتيح + موديلات بديلة عند الخطأ
-            global ai_model
             reply_text = None
             was_safety_blocked = False
             last_error = None
 
             for model_name in FALLBACK_MODELS:
-                if model_name != FALLBACK_MODELS[0]:
-                    old_history = list(chat.history) if chat else []
-                    ai_model = create_model(GEMINI_API_KEYS[current_key_index], model_name)
-                    user_chats[message.author.id] = ai_model.start_chat(history=old_history)
-                    chat = user_chats[message.author.id]
-
                 attempts = 0
                 max_attempts = len(GEMINI_API_KEYS)
                 while attempts < max_attempts:
                     try:
-                        response = await asyncio.to_thread(
+                        api_key = GEMINI_API_KEYS[current_key_index]
+                        reply_text, was_safety_blocked = await asyncio.to_thread(
                             chat.send_message,
                             context_text,
-                            request_options={"retry": None, "timeout": 15},
+                            api_key,
+                            model_name,
+                            15,
                         )
-                        reply_text, was_safety_blocked = extract_response_text(response)
                         if reply_text or was_safety_blocked:
                             break
                         raise Exception("Empty response from model")
@@ -790,15 +792,10 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
                         err_str = str(api_err).lower()
                         last_error = api_err
                         if any(k in err_str for k in ("invalid", "history", "400", "content")):
-                            # إصلاح تاريخ المحادثة إذا تلف وإعادة المحاولة نظيفة
-                            user_chats.pop(message.author.id, None)
-                            chat = get_chat(message.author.id)
+                            chat.history.clear()
                             attempts += 1
                         elif any(k in err_str for k in ("quota", "rate", "429", "resource", "timeout", "deadline", "503", "500", "unavailable", "empty")):
-                            old_history = list(chat.history) if chat else []
-                            ai_model = rotate_key(model_name)
-                            user_chats[message.author.id] = ai_model.start_chat(history=old_history)
-                            chat = user_chats[message.author.id]
+                            rotate_key(model_name)
                             attempts += 1
                         else:
                             break
@@ -867,24 +864,21 @@ async def auto_chat_respond(channel, channel_id: int):
 
         reply_text = None
         attempts = 0
-        while attempts < len(GEMINI_API_KEYS):
+        while attempts < min(5, len(GEMINI_API_KEYS)):
             try:
-                response = await asyncio.to_thread(
+                api_key = GEMINI_API_KEYS[current_key_index]
+                reply_text, _ = await asyncio.to_thread(
                     chat.send_message,
                     prompt,
-                    request_options={"retry": None, "timeout": 12},
+                    api_key,
+                    FALLBACK_MODELS[0],
+                    12,
                 )
-                reply_text = response.text
                 break
             except Exception as api_err:
                 err_str = str(api_err).lower()
                 if any(k in err_str for k in ("quota", "rate", "429", "resource", "timeout", "deadline", "503")):
-                    global ai_model
-                    ai_model = rotate_key()
-                    key = f"channel_{channel_id}"
-                    if key in user_chats:
-                        del user_chats[key]
-                    chat = get_channel_chat(channel_id)
+                    rotate_key()
                     attempts += 1
                 else:
                     return  # إذا خطأ آخر ما يتدخلش
