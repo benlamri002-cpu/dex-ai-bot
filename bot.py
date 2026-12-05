@@ -608,7 +608,7 @@ async def generate_and_send_image(channel_or_message, prompt_text: str, reply_to
                 color=0x9B59B6,
             )
             embed.set_image(url="attachment://dex_ai_image.jpg")
-            embed.set_footer(text="توليد Dex AI 🇩🇿")
+            embed.set_footer(text="توليد حمودا 🇩🇿")
 
             if reply_to:
                 await reply_to.reply(embed=embed, file=img_file)
@@ -1014,7 +1014,7 @@ def split_message(text: str, max_length: int) -> list:
 async def help_command(ctx):
     """عرض قائمة الأوامر"""
     embed = discord.Embed(
-        title="🤖 Dex AI Bot - المساعدة",
+        title="🤖 حمودا - المساعدة",
         description="مرحبا بيك! أنا بوت ذكي نهدر بالجزائرية 🇩🇿",
         color=0x2ECC71,
     )
@@ -1060,7 +1060,7 @@ async def help_command(ctx):
 async def info_command(ctx):
     """معلومات عن البوت"""
     embed = discord.Embed(
-        title="ℹ️ معلومات Dex AI Bot",
+        title="ℹ️ معلومات حمودا",
         color=0x3498DB,
     )
     embed.add_field(name="👨‍💻 صانع البوت", value="**Dex**", inline=True)
