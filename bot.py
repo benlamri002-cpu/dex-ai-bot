@@ -143,6 +143,8 @@ last_auto_chat = {}           # آخر مرة تدخل في كل شانل
 last_bot_interaction = {}     # آخر مرة تكلم فيها الناس مع البوت في كل سيرفر
 last_lonely_msg = {}          # آخر مرة قالهم البوت "نسيتوني"
 last_active_channel = {}      # آخر شانل كان فيه نشاط في كل سيرفر
+last_gif_sent = {}            # منع إرسال GIF في كل رسالة (حد أدنى 3 دقائق بين كل GIF)
+GIF_COOLDOWN_SECONDS = 180
 
 PROFILES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_profiles.json")
 
@@ -233,12 +235,12 @@ def fetch_reaction_gif(reaction: str) -> str | None:
 
 
 def get_server_emojis_hint(guild: discord.Guild | None) -> str:
-    """جلب عينة من إيموجيات السيرفر باش يستعملها البوت في كلامو"""
-    if not guild or not guild.emojis:
+    """جلب عينة من إيموجيات السيرفر أحياناً فقط (25%) باش ما يكثرش منهم"""
+    if not guild or not guild.emojis or random.random() > 0.25:
         return ""
-    sample = random.sample(list(guild.emojis), min(8, len(guild.emojis)))
+    sample = random.sample(list(guild.emojis), min(5, len(guild.emojis)))
     emojis_str = " ".join(str(e) for e in sample)
-    return f"[إيموجيات السيرفر المتاحة: {emojis_str}]\n"
+    return f"[إيموجيات السيرفر المتاحة (استعمل واحد فقط لو ناسب): {emojis_str}]\n"
 
 
 def get_chat(user_id: int) -> LightweightChat:
@@ -789,9 +791,12 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
                 await message.reply(reply_text, allowed_mentions=SAFE_MENTIONS)
 
             if gif_tag:
-                gif_url = await asyncio.to_thread(fetch_reaction_gif, gif_tag)
-                if gif_url:
-                    await message.channel.send(gif_url)
+                now_gif = datetime.now().timestamp()
+                if (now_gif - last_gif_sent.get(message.channel.id, 0)) >= GIF_COOLDOWN_SECONDS and random.random() < 0.45:
+                    gif_url = await asyncio.to_thread(fetch_reaction_gif, gif_tag)
+                    if gif_url:
+                        last_gif_sent[message.channel.id] = now_gif
+                        await message.channel.send(gif_url)
 
         except Exception as e:
             error_msg = str(e)
