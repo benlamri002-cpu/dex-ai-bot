@@ -144,7 +144,9 @@ last_bot_interaction = {}     # آخر مرة تكلم فيها الناس مع 
 last_lonely_msg = {}          # آخر مرة قالهم البوت "نسيتوني"
 last_active_channel = {}      # آخر شانل كان فيه نشاط في كل سيرفر
 last_gif_sent = {}            # منع إرسال GIF في كل رسالة (حد أدنى 3 دقائق بين كل GIF)
+last_sticker_sent = {}        # منع إرسال ستيكر في كل رسالة (حد أدنى 3 دقائق)
 GIF_COOLDOWN_SECONDS = 180
+STICKER_COOLDOWN_SECONDS = 180
 
 PROFILES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_profiles.json")
 
@@ -190,9 +192,10 @@ def get_profile_context(user: discord.abc.User) -> str:
     return f"[ملف {user.display_name}: {' | '.join(parts)}]\n" if parts else ""
 
 
-def parse_and_clean_tags(user: discord.abc.User, raw_text: str) -> tuple[str, str | None]:
-    """استخراج وسوم [SAVE: ...] و [GIF: ...] وحذفها من النص المرسل"""
+def parse_and_clean_tags(user: discord.abc.User, raw_text: str) -> tuple[str, str | None, str | None]:
+    """استخراج وسوم [SAVE: ...] و [GIF: ...] و [STICKER: ...] وحذفها من النص المرسل"""
     gif_tag = None
+    sticker_tag = None
 
     # استخراج [SAVE: ...]
     save_matches = re.findall(r"\[SAVE:\s*([^\]]+)\]", raw_text, flags=re.IGNORECASE)
@@ -217,8 +220,13 @@ def parse_and_clean_tags(user: discord.abc.User, raw_text: str) -> tuple[str, st
     if gif_match:
         gif_tag = gif_match.group(1).lower()
 
-    clean = re.sub(r"\[(?:SAVE|GIF):[^\]]*\]", "", raw_text, flags=re.IGNORECASE).strip()
-    return clean, gif_tag
+    # استخراج [STICKER: ...]
+    st_match = re.search(r"\[STICKER:\s*([^\]]+)\]", raw_text, flags=re.IGNORECASE)
+    if st_match:
+        sticker_tag = st_match.group(1).strip()
+
+    clean = re.sub(r"\[(?:SAVE|GIF|STICKER):[^\]]*\]", "", raw_text, flags=re.IGNORECASE).strip()
+    return clean, gif_tag, sticker_tag
 
 
 def fetch_reaction_gif(reaction: str) -> str | None:
@@ -235,12 +243,31 @@ def fetch_reaction_gif(reaction: str) -> str | None:
 
 
 def get_server_emojis_hint(guild: discord.Guild | None) -> str:
-    """جلب عينة من إيموجيات السيرفر أحياناً فقط (25%) باش ما يكثرش منهم"""
-    if not guild or not guild.emojis or random.random() > 0.25:
-        return ""
-    sample = random.sample(list(guild.emojis), min(5, len(guild.emojis)))
-    emojis_str = " ".join(str(e) for e in sample)
-    return f"[إيموجيات السيرفر المتاحة (استعمل واحد فقط لو ناسب): {emojis_str}]\n"
+    """جلب عينة من إيموجيات السيرفر وستيكرز السيرفر أحياناً فقط باش ما يكثرش منهم"""
+    hints = []
+    if guild and guild.emojis and random.random() < 0.25:
+        sample = random.sample(list(guild.emojis), min(5, len(guild.emojis)))
+        hints.append(f"[إيموجيات السيرفر المتاحة (استعمل واحد فقط لو ناسب): {' '.join(str(e) for e in sample)}]")
+    if guild and guild.stickers and random.random() < 0.20:
+        avail = [s.name for s in guild.stickers if s.available]
+        if avail:
+            st_sample = random.sample(avail, min(5, len(avail)))
+            hints.append(f"[ستيكرز السيرفر المتاحة (لو ناسب اكتب [STICKER: الاسم]): {', '.join(st_sample)}]")
+    return ("\n".join(hints) + "\n") if hints else ""
+
+
+def find_guild_sticker(guild: discord.Guild | None, name: str):
+    """البحث عن ستيكر في السيرفر بالاسم"""
+    if not guild or not guild.stickers or not name:
+        return None
+    name_l = name.lower().strip()
+    for s in guild.stickers:
+        if s.available and s.name.lower() == name_l:
+            return s
+    for s in guild.stickers:
+        if s.available and name_l in s.name.lower():
+            return s
+    return None
 
 
 def get_chat(user_id: int) -> LightweightChat:
@@ -774,10 +801,18 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
             if not reply_text:
                 raise last_error or Exception("All models/keys failed")
 
-            # استخراج وحفظ الذاكرة [SAVE: ...] والـ GIF [GIF: ...]
-            reply_text, gif_tag = parse_and_clean_tags(message.author, reply_text)
+            # استخراج وحفظ الذاكرة [SAVE: ...] والـ GIF [GIF: ...] والستيكر [STICKER: ...]
+            reply_text, gif_tag, sticker_tag = parse_and_clean_tags(message.author, reply_text)
             if not reply_text:
                 reply_text = "هههه 👍"
+
+            sticker_obj = None
+            if sticker_tag and message.guild:
+                now_st = datetime.now().timestamp()
+                if (now_st - last_sticker_sent.get(message.channel.id, 0)) >= STICKER_COOLDOWN_SECONDS:
+                    sticker_obj = find_guild_sticker(message.guild, sticker_tag)
+                    if sticker_obj:
+                        last_sticker_sent[message.channel.id] = now_st
 
             # تقسيم الرد إذا كان طويلاً
             if len(reply_text) > MAX_RESPONSE_LENGTH:
@@ -787,8 +822,19 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
                         await message.reply(chunk, allowed_mentions=SAFE_MENTIONS)
                     else:
                         await message.channel.send(chunk, allowed_mentions=SAFE_MENTIONS)
+                if sticker_obj:
+                    try:
+                        await message.channel.send(stickers=[sticker_obj])
+                    except Exception:
+                        pass
             else:
-                await message.reply(reply_text, allowed_mentions=SAFE_MENTIONS)
+                kwargs = {"allowed_mentions": SAFE_MENTIONS}
+                if sticker_obj:
+                    kwargs["stickers"] = [sticker_obj]
+                try:
+                    await message.reply(reply_text, **kwargs)
+                except Exception:
+                    await message.reply(reply_text, allowed_mentions=SAFE_MENTIONS)
 
             if gif_tag:
                 now_gif = datetime.now().timestamp()
