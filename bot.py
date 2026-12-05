@@ -16,7 +16,7 @@ import random
 import asyncio
 import urllib.parse
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime
 from collections import defaultdict, deque
 from config import (
     DISCORD_TOKEN,
@@ -141,41 +141,6 @@ AUTO_CHAT_MIN_USERS = 2       # لازم يكونو على الأقل شخصين
 AUTO_CHAT_COOLDOWN = 240      # 4 دقائق راحة بين كل مشاركة تلقائية
 last_auto_chat = {}           # آخر مرة تدخل في كل شانل
 
-MOD_CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "moderation_config.json")
-
-
-def load_mod_config() -> dict:
-    """تحميل إعدادات الحماية لكل سيرفر"""
-    if os.path.exists(MOD_CONFIG_FILE):
-        try:
-            with open(MOD_CONFIG_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
-
-
-def save_mod_config(data: dict):
-    """حفظ إعدادات الحماية"""
-    with open(MOD_CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
-
-mod_configs = load_mod_config()
-
-
-def get_guild_mod(guild_id: int) -> dict:
-    """إعدادات السيرفر الافتراضية أو المحفوظة"""
-    key = str(guild_id)
-    if key not in mod_configs:
-        mod_configs[key] = {
-            "log_channel_id": None,
-            "timeout_minutes": 10,
-            "delete_message": True,
-        }
-        save_mod_config(mod_configs)
-    return mod_configs[key]
-
 
 def get_chat(user_id: int) -> LightweightChat:
     """الحصول على محادثة المستخدم أو إنشاء واحدة جديدة (مع حد أقصى 100 مستخدم لتوفير الرام)"""
@@ -278,143 +243,6 @@ async def on_ready():
         name="منشنّي باش نهدر معاك 🇩🇿"
     )
     await bot.change_presence(status=discord.Status.online, activity=activity)
-
-
-async def handle_server_bad_word(message: discord.Message, matched_word: str, severity: str = "قوي"):
-    """معالجة السب المتوسط/القوي في السيرفر: حذف + تايم أوت + لوق"""
-    mod_cfg = get_guild_mod(message.guild.id)
-    timeout_minutes = mod_cfg.get("timeout_minutes", 10)
-    delete_msg = mod_cfg.get("delete_message", True)
-    log_channel_id = mod_cfg.get("log_channel_id")
-
-    original_content = message.content
-    actions_taken = []
-
-    # 1. حذف الرسالة إذا مفعل
-    if delete_msg:
-        try:
-            await message.delete()
-            actions_taken.append("🗑️ تم حذف الرسالة")
-        except discord.Forbidden:
-            actions_taken.append("⚠️ ما قدرتش نحذف الرسالة (نقص صلاحيات)")
-        except discord.NotFound:
-            pass
-    else:
-        actions_taken.append("📝 الرسالة بقات (الحذف معطّل)")
-
-    # 2. إعطاء تايم أوت
-    if timeout_minutes > 0 and isinstance(message.author, discord.Member):
-        try:
-            await message.author.timeout(
-                timedelta(minutes=timeout_minutes),
-                reason=f"سب ({severity}): {matched_word}",
-            )
-            actions_taken.append(f"⏳ تايم أوت: {timeout_minutes} دقيقة")
-        except discord.Forbidden:
-            actions_taken.append("⚠️ ما قدرتش نعطيه تايم أوت (رتبتو عالية أو نقص صلاحيات)")
-        except Exception as e:
-            actions_taken.append(f"⚠️ خطأ في التايم أوت: {e}")
-    else:
-        actions_taken.append("⏸️ التايم أوت معطّل")
-
-    # 3. تنبيه مختصر في الشانل (ينحذف تلقائياً بعد 7 ثواني)
-    try:
-        timeout_note = f" (تايم أوت {timeout_minutes} د)" if any("تايم أوت:" in a for a in actions_taken) else ""
-        await message.channel.send(
-            f"⛔ {message.author.mention} احترم روحك يا خويا! ممنوع هاد الكلام هنا{timeout_note}.",
-            delete_after=7,
-        )
-    except Exception:
-        pass
-
-    # 4. إرسال التقرير في الروم المخصصة
-    if log_channel_id:
-        log_channel = message.guild.get_channel(log_channel_id)
-        if log_channel is None:
-            try:
-                log_channel = await message.guild.fetch_channel(log_channel_id)
-            except Exception:
-                log_channel = None
-
-        if log_channel:
-            sev_badge = "🔴 قوي" if severity == "قوي" else "🟠 متوسط"
-            embed = discord.Embed(
-                title=f"🚨 رصد سب ({sev_badge})",
-                color=0xE74C3C if severity == "قوي" else 0xE67E22,
-                timestamp=datetime.now(),
-            )
-            embed.add_field(
-                name="👤 العضو",
-                value=f"{message.author.mention}\n`{message.author.name}` (`{message.author.id}`)",
-                inline=True,
-            )
-            embed.add_field(
-                name="📍 الروم",
-                value=f"{message.channel.mention}",
-                inline=True,
-            )
-            embed.add_field(
-                name="⚠️ الخطورة / السبب",
-                value=f"{sev_badge}\n||{matched_word}||",
-                inline=True,
-            )
-            content_preview = original_content[:1000] if original_content else "—"
-            embed.add_field(
-                name="💬 الكلام لي قالو",
-                value=f"```{content_preview}```",
-                inline=False,
-            )
-            embed.add_field(
-                name="⚡ الإجراءات",
-                value="\n".join(actions_taken),
-                inline=False,
-            )
-            embed.set_footer(text="نظام الحماية الذكي | Dex AI")
-            try:
-                await log_channel.send(embed=embed)
-            except Exception as e:
-                print(f"[MOD-LOG ERROR] {e}", flush=True)
-
-
-async def ai_moderate_message(message: discord.Message):
-    """فحص ذكي بالـ AI في الخلفية لاكتشاف السب الجزائري وتشفيره (خفيف مسموح، متوسط/قوي يتعاقب)"""
-    try:
-        clean = re.sub(r"<@!?\d+>", "", message.content).strip()
-        if len(clean) < 4 or clean.startswith("!"):
-            return
-        if normalize_text(clean).strip().lower() in GREETING_WORDS:
-            return
-
-        mod_prompt = (
-            "أنت مشرف ذكي تفهم اللهجة الجزائرية والمغاربية والعربية والفرنسية والإنجليزية وتفهم تشفيرات السب (أرقام بدل حروف مثل 3/7/9، حروف متفرقة، رموز، قلب حروف).\n"
-            "صنّف هاد الرسالة حسب خطورة السب الحقيقي:\n"
-            "- NONE: كلام عادي ما فيهش سب.\n"
-            "- MILD: سب خفيف أو عادي في الهدرة اليومية (مثل: كلب، حمار، غبي، قود، قوده، تافه، بغل).\n"
-            "- MEDIUM: سب متوسط مهين بالجزائرية أو لعن واضح.\n"
-            "- HIGH: سب قوي فاحش أو قذف أو سب الوالدين/العرض أو تشفير لسب قوي (مثل: قحبة، 9a7ba، منيوك، نيك، زبي، طبون، طحان، ولد القحبة، fdp، ntm).\n"
-            "جاوب بكلمة واحدة فقط: NONE أو MILD أو MEDIUM أو HIGH\n\n"
-            f"الرسالة: {clean[:300]}"
-        )
-        text = None
-        for _ in range(min(3, len(GEMINI_API_KEYS))):
-            try:
-                text, _ = await asyncio.to_thread(generate_one_shot, mod_prompt, FALLBACK_MODELS[0], 8)
-                break
-            except Exception as err:
-                if any(k in str(err).lower() for k in ("quota", "rate", "429", "resource", "503", "timeout")):
-                    rotate_key()
-                else:
-                    return
-
-        if not text:
-            return
-        verdict = text.strip().upper()
-        if "HIGH" in verdict:
-            await handle_server_bad_word(message, "تصنيف AI: سب جزائري قوي", severity="قوي")
-        elif "MEDIUM" in verdict:
-            await handle_server_bad_word(message, "تصنيف AI: سب جزائري متوسط", severity="متوسط")
-    except Exception:
-        pass
 
 
 async def maybe_add_reaction(message: discord.Message):
@@ -609,17 +437,6 @@ async def on_message(message: discord.Message):
     if message.id in processed_message_ids:
         return
     processed_message_ids.append(message.id)
-
-    # ═══════════════════════════════════════════
-    # 🛡️ فحص السب في السيرفر كامل (متوسط/قوي فقط)
-    # ═══════════════════════════════════════════
-    if message.guild and message.content and not message.content.strip().startswith("!"):
-        matched_word = find_bad_word(message.content)
-        if matched_word:
-            await handle_server_bad_word(message, matched_word, severity="قوي")
-            return
-        # فحص ذكي بالـ AI في الخلفية لاكتشاف أي سب متوسط/قوي غير موجود في القائمة
-        asyncio.create_task(ai_moderate_message(message))
 
     # ═══════════════════════════════════════════
     # 🔍 تحديد نوع التفاعل (جلب الرسالة المردود عليها مرة واحدة فقط)
@@ -956,8 +773,7 @@ async def help_command(ctx):
             "`!info` / `!معلومات` - معلومات على البوت\n"
             "`!reset` / `!مسح` - مسح المحادثة\n"
             "`!ping` - فحص السرعة\n"
-            "`!topics` / `!مواضيع` - المواضيع المتاحة\n"
-            "`!اعدادات` / `!mod` - إعدادات الحماية (للأدمن)"
+            "`!topics` / `!مواضيع` - المواضيع المتاحة"
         ),
         inline=False,
     )
@@ -1042,136 +858,6 @@ async def imagine_command(ctx, *, prompt: str = None):
         await ctx.reply("🎨 اكتب وصف الصورة لي تحبها! مثال: `!صورة قط يلبس نظارات في الجزائر`")
         return
     await generate_and_send_image(ctx.channel, prompt, reply_to=ctx.message)
-
-
-# ─────────────────────────────────────────────────────────
-# 🛡️ أوامر إعدادات الحماية من السب (للأدمن فقط)
-# ─────────────────────────────────────────────────────────
-def is_admin():
-    """التحقق من صلاحية الأدمن أو إدارة السيرفر"""
-    async def predicate(ctx):
-        if ctx.guild and (ctx.author.guild_permissions.administrator or ctx.author.guild_permissions.manage_guild):
-            return True
-        await ctx.send("⛔ هاد الأمر للأدمن فقط يا خويا!")
-        return False
-    return commands.check(predicate)
-
-
-@bot.command(name="mod", aliases=["اعدادات", "الحماية"])
-@is_admin()
-async def mod_settings_command(ctx):
-    """عرض إعدادات الحماية من السب وطريقة تعديلها"""
-    cfg = get_guild_mod(ctx.guild.id)
-    log_id = cfg.get("log_channel_id")
-    log_str = f"<#{log_id}>" if log_id else "❌ غير محددة"
-    timeout_min = cfg.get("timeout_minutes", 10)
-    timeout_str = f"⏳ {timeout_min} دقيقة" if timeout_min > 0 else "⏸️ معطّل"
-    delete_str = "✅ نعم (يحذف)" if cfg.get("delete_message", True) else "❌ لا (يخليها)"
-
-    embed = discord.Embed(
-        title="🛡️ إعدادات الحماية من السب",
-        description="البوت يفحص كلام الناس كامل في السيرفر ويطبق هاد الإعدادات:",
-        color=0xF39C12,
-    )
-    embed.add_field(name="📍 روم اللوغ (التقارير)", value=log_str, inline=True)
-    embed.add_field(name="⏳ مدة التايم أوت", value=timeout_str, inline=True)
-    embed.add_field(name="🗑️ حذف الرسالة", value=delete_str, inline=True)
-    embed.add_field(
-        name="📝 أوامر التعديل",
-        value=(
-            "`!setlog #روم` — تحديد روم إرسال السب (أو `!setlog off` للإلغاء)\n"
-            "`!settimeout 10` — مدة التايم أوت بالدقائق (`0` للإلغاء)\n"
-            "`!setdelete نعم` أو `لا` (أو `on` / `off`) — حذف الرسالة أو لا"
-        ),
-        inline=False,
-    )
-    embed.set_footer(text="نظام الحماية | Dex AI")
-    await ctx.send(embed=embed)
-
-
-@bot.command(name="setlog", aliases=["روم_السب", "تحديد_الروم"])
-@is_admin()
-async def set_log_channel(ctx, channel: str = None):
-    """تحديد روم تقارير السب"""
-    if not channel:
-        await ctx.send("⚠️ اكتب: `!setlog #اسم_الروم` أو `!setlog off` باش تلغيها.")
-        return
-
-    cfg = get_guild_mod(ctx.guild.id)
-    if channel.lower() in ("off", "لا", "الغاء", "none", "0"):
-        cfg["log_channel_id"] = None
-        save_mod_config(mod_configs)
-        await ctx.send("✅ تم إلغاء روم تقارير السب.")
-        return
-
-    # استخراج ID الروم من المنشن <#123456> أو رقم مباشر
-    match = re.search(r"(\d+)", channel)
-    if not match:
-        await ctx.send("❌ ما لقيتش الروم يا خويا! منشنها كيما هكا: `!setlog #logs`")
-        return
-
-    ch_id = int(match.group(1))
-    target_ch = ctx.guild.get_channel(ch_id)
-    if not target_ch:
-        await ctx.send("❌ هاد الروم ما كايناش في السيرفر!")
-        return
-
-    perms = target_ch.permissions_for(ctx.guild.me)
-    if not (perms.view_channel and perms.send_messages and perms.embed_links):
-        await ctx.send(
-            f"⚠️ حددت {target_ch.mention}، بصح **ما عنديش صلاحية ندخل أو نكتب فيها!**\n"
-            f"ادخل لإعدادات {target_ch.mention} وأعطيني صلاحية: `View Channel` و `Send Messages` و `Embed Links`."
-        )
-    else:
-        await ctx.send(f"✅ تمام! أي واحد يسب في السيرفر راح نبعث كلامو وتقريرو في {target_ch.mention} 🚨")
-
-    cfg["log_channel_id"] = ch_id
-    save_mod_config(mod_configs)
-
-
-@bot.command(name="settimeout", aliases=["تايم_اوت", "مدة_التايم"])
-@is_admin()
-async def set_timeout_duration(ctx, minutes: int = None):
-    """تحديد مدة التايم أوت بالدقائق"""
-    if minutes is None or minutes < 0 or minutes > 40320:
-        await ctx.send("⚠️ اكتب عدد الدقائق (من `0` إلى `40320`). مثال: `!settimeout 10` (`0` = بدون تايم أوت)")
-        return
-
-    cfg = get_guild_mod(ctx.guild.id)
-    cfg["timeout_minutes"] = minutes
-    save_mod_config(mod_configs)
-
-    if minutes == 0:
-        await ctx.send("✅ تم تعطيل التايم أوت التلقائي.")
-    else:
-        await ctx.send(f"✅ تمام! أي واحد يسب راح ياخذ تايم أوت **{minutes} دقيقة** ⏳")
-
-
-@bot.command(name="setdelete", aliases=["حذف_السب", "حذف_الرسالة"])
-@is_admin()
-async def set_delete_message(ctx, choice: str = None):
-    """تحديد حذف رسالة السب أو إبقائها"""
-    if not choice:
-        await ctx.send("⚠️ اكتب: `!setdelete نعم` أو `!setdelete لا` (أو `on` / `off`)")
-        return
-
-    val = choice.lower().strip()
-    if val in ("نعم", "ايه", "on", "yes", "true", "1"):
-        delete_flag = True
-    elif val in ("لا", "off", "no", "false", "0"):
-        delete_flag = False
-    else:
-        await ctx.send("❌ اختار غير `نعم` ولا `لا` (أو `on` / `off`).")
-        return
-
-    cfg = get_guild_mod(ctx.guild.id)
-    cfg["delete_message"] = delete_flag
-    save_mod_config(mod_configs)
-
-    if delete_flag:
-        await ctx.send("✅ تمام! كي واحد يسب **راح تتحذف رسالتو** مباشرة 🗑️")
-    else:
-        await ctx.send("✅ تمام! كي واحد يسب **ما تتحذفش رسالتو** (تبقى في الشات) 📝")
 
 
 @bot.event
