@@ -35,10 +35,10 @@ from config import (
 current_key_index = 0
 
 GENERATION_CONFIG = {
-    "temperature": 0.6,
-    "topP": 0.9,
+    "temperature": 0.78,
+    "topP": 0.92,
     "topK": 40,
-    "maxOutputTokens": 600,
+    "maxOutputTokens": 500,
 }
 
 SAFETY_SETTINGS = [
