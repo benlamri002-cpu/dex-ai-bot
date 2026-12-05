@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 moderation_config.json
+user_profiles.json
