@@ -136,8 +136,9 @@ GREETING_WORDS = {
     "hi", "hello", "hey", "wach", "cv", "labas", "لاباس",
 }
 channel_message_buffer = defaultdict(list)  # آخر رسائل كل شانل
-AUTO_CHAT_MSG_COUNT = 6       # بعد كم رسالة يدخل المحادثة
-AUTO_CHAT_COOLDOWN = 120      # ثواني بين كل تدخل تلقائي
+AUTO_CHAT_MSG_COUNT = 10      # بعد 10 رسائل حقيقية في الشات
+AUTO_CHAT_MIN_USERS = 2       # لازم يكونو على الأقل شخصين يتفاعلو مع بعض
+AUTO_CHAT_COOLDOWN = 240      # 4 دقائق راحة بين كل مشاركة تلقائية
 last_auto_chat = {}           # آخر مرة تدخل في كل شانل
 
 MOD_CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "moderation_config.json")
@@ -645,22 +646,24 @@ async def on_message(message: discord.Message):
         if len(clean_msg) >= 3 and not clean_msg.startswith("!"):
             channel_id = message.channel.id
             channel_message_buffer[channel_id].append({
+                "author_id": message.author.id,
                 "author": message.author.display_name,
                 "content": clean_msg,
                 "time": datetime.now().strftime('%H:%M'),
             })
-            if len(channel_message_buffer[channel_id]) > 15:
-                channel_message_buffer[channel_id] = channel_message_buffer[channel_id][-15:]
+            if len(channel_message_buffer[channel_id]) > 20:
+                channel_message_buffer[channel_id] = channel_message_buffer[channel_id][-20:]
 
             # رياكشن طبيعي أحياناً
             await maybe_add_reaction(message)
 
             now = datetime.now().timestamp()
             last_time = last_auto_chat.get(channel_id, 0)
-            msg_count = len(channel_message_buffer[channel_id])
+            buf = channel_message_buffer[channel_id]
+            unique_users = len({m.get("author_id") for m in buf if m.get("author_id")})
 
-            if msg_count >= AUTO_CHAT_MSG_COUNT and (now - last_time) > AUTO_CHAT_COOLDOWN:
-                if random.random() < 0.40:
+            if len(buf) >= AUTO_CHAT_MSG_COUNT and unique_users >= AUTO_CHAT_MIN_USERS and (now - last_time) > AUTO_CHAT_COOLDOWN:
+                if random.random() < 0.35:
                     last_auto_chat[channel_id] = now
                     await auto_chat_respond(message.channel, channel_id)
 
@@ -839,38 +842,35 @@ async def generate_ai_reply(message: discord.Message, user_text: str, ref_msg: d
 
 
 async def auto_chat_respond(channel, channel_id: int):
-    """البوت يتدخل تلقائياً في محادثة الشات العام"""
+    """البوت يتدخل تلقائياً بشكل متفرق لما يلاحظ تفاعل بين الناس في الشات العام"""
     try:
         messages_data = channel_message_buffer.get(channel_id, [])
         if not messages_data:
             return
 
-        # تجميع آخر الرسائل كسياق
+        # تجميع آخر 12 رسالة كسياق واضح
         conversation = "\n".join(
-            f"- {m['author']} ({m['time']}): {m['content']}"
-            for m in messages_data[-10:]
+            f"- {m['author']}: {m['content']}"
+            for m in messages_data[-12:]
         )
 
         prompt = (
-            f"[أنت تتابع محادثة في شات عام بين أشخاص. شارك معاهم بشكل طبيعي]\n"
-            f"[لا تكون رسمي بزاف، كون عادي كأنك واحد من الجماعة، امزح، علّق، شارك رأيك]\n"
-            f"[خليك قصير ومختصر - جملة أو جملتين كيما أي شخص عادي في الشات]\n"
-            f"[ما تقولش 'أنا بوت' ولا 'أنا ذكاء اصطناعي' خلّي الحوار طبيعي]\n\n"
+            f"{SYSTEM_PROMPT}\n\n"
+            f"---\n"
+            f"راك تقرا في محادثة شات عام بين أعضاء السيرفر. افهم مليح الموضوع لي راهم يهدرو فيه قبل ما تجاوب.\n"
+            f"- شارك بتعليق واحد ذكي، طبيعي، ومختصر (جملة أو جملتين فقط) في صلب الموضوع بالجزائرية.\n"
+            f"- تفاعل مع كلامهم مباشرة (أو امزح معاهم على حساب السياق)، وما تخرجش على الموضوع.\n\n"
             f"المحادثة الحالية:\n{conversation}\n\n"
-            f"شارك في المحادثة بتعليق قصير وطبيعي بالجزائرية:"
+            f"تعليقك الطبيعي والمختصر:"
         )
-
-        chat = get_channel_chat(channel_id)
 
         reply_text = None
         attempts = 0
         while attempts < min(5, len(GEMINI_API_KEYS)):
             try:
-                api_key = GEMINI_API_KEYS[current_key_index]
                 reply_text, _ = await asyncio.to_thread(
-                    chat.send_message,
+                    generate_one_shot,
                     prompt,
-                    api_key,
                     FALLBACK_MODELS[0],
                     12,
                 )
@@ -884,15 +884,14 @@ async def auto_chat_respond(channel, channel_id: int):
                     return  # إذا خطأ آخر ما يتدخلش
 
         if reply_text:
-            # خلي الرد قصير للتدخل التلقائي
-            if len(reply_text) > 500:
-                reply_text = reply_text[:497] + "..."
+            if len(reply_text) > 400:
+                reply_text = reply_text[:397] + "..."
             async with channel.typing():
-                # تأخير طبيعي باش ما يبانش بوت
-                await asyncio.sleep(random.uniform(1.5, 3.5))
-            await channel.send(reply_text)
-            # حفظ رد البوت في السياق ومسح القديم فقط
-            channel_message_buffer[channel_id] = channel_message_buffer[channel_id][-4:] + [{
+                await asyncio.sleep(random.uniform(1.5, 3.0))
+            await channel.send(reply_text, allowed_mentions=SAFE_MENTIONS)
+            # تصفير العداد مع الاحتفاظ بآخر رسالتين + رد البوت كسياق لو واحد رد عليه
+            channel_message_buffer[channel_id] = channel_message_buffer[channel_id][-2:] + [{
+                "author_id": None,
                 "author": bot.user.display_name,
                 "content": reply_text,
                 "time": datetime.now().strftime('%H:%M'),
