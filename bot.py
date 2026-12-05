@@ -145,8 +145,10 @@ last_lonely_msg = {}          # آخر مرة قالهم البوت "نسيتو�
 last_active_channel = {}      # آخر شانل كان فيه نشاط في كل سيرفر
 last_gif_sent = {}            # منع إرسال GIF في كل رسالة (حد أدنى 3 دقائق بين كل GIF)
 last_sticker_sent = {}        # منع إرسال ستيكر في كل رسالة (حد أدنى 3 دقائق)
+last_reaction_sent = {}       # منع الرياكشن على كل رسالة (حد أدنى 45 ثانية في الشانل)
 GIF_COOLDOWN_SECONDS = 180
 STICKER_COOLDOWN_SECONDS = 180
+REACTION_COOLDOWN_SECONDS = 45
 
 PROFILES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_profiles.json")
 
@@ -422,24 +424,38 @@ async def lonely_check_loop():
 
 
 async def maybe_add_reaction(message: discord.Message):
-    """إضافة رياكشن طبيعي (أو إيموجي السيرفر) أحياناً في الشات العام"""
-    text = message.content.lower()
-    if len(text) < 3 or random.random() > 0.16:
+    """إضافة رياكشن طبيعي على حسب جو الرسالة (مو دائماً، بحد زمني 45 ثانية)"""
+    text = message.content.lower().strip()
+    if len(text) < 3 or random.random() > 0.12:
+        return
+
+    now = datetime.now().timestamp()
+    if (now - last_reaction_sent.get(message.channel.id, 0)) < REACTION_COOLDOWN_SECONDS:
         return
 
     emoji = None
-    if message.guild and message.guild.emojis and random.random() < 0.45:
-        emoji = random.choice(message.guild.emojis)
-    elif any(w in text for w in ("هههه", "hhh", "mdr", "lol", "😂", "🤣")):
-        emoji = "😂"
-    elif any(w in text for w in ("واعر", "مليح", "صح", "برافو", "bravo", "top", "🔥")):
-        emoji = "🔥"
-    elif any(w in text for w in ("والله", "يعطيك الصحة", "شكرا", "merci", "❤️")):
-        emoji = "👍"
+    # 1. ضحك وتمسخير وميمز
+    if any(w in text for w in ("هههه", "hhh", "mdr", "lol", "😂", "🤣", "مت", "قتلتني", "تمسخير", "تضحك")):
+        emoji = random.choice(["😂", "🤣", "💀"])
+    # 2. صدمة أو استغراب أو طقطقة خفيفة
+    elif any(w in text for w in ("مستحيل", "ياو", "بصح", "علاش", "واش راك تقول", "والله؟", "wtf", "bruh")):
+        emoji = random.choice(["👀", "🤨", "😭"])
+    # 3. كلام واعر وحماس
+    elif any(w in text for w in ("واعر", "مليح", "برافو", "bravo", "top", "🔥", "أسطورة", "كفو", "gg")):
+        emoji = random.choice(["🔥", "💯", "👏"])
+    # 4. تحية وشكر ومحبة
+    elif any(w in text for w in ("سلام", "اهلا", "صباح الخير", "يعطيك الصحة", "شكرا", "merci", "❤️")):
+        emoji = random.choice(["👋", "❤️", "👍"])
+    # 5. أحياناً إيموجي السيرفر المخصص
+    elif message.guild and message.guild.emojis and random.random() < 0.30:
+        avail = [e for e in message.guild.emojis if e.available]
+        if avail:
+            emoji = random.choice(avail)
 
     if emoji:
         try:
             await message.add_reaction(emoji)
+            last_reaction_sent[message.channel.id] = now
         except Exception:
             pass
 
